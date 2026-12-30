@@ -15,4 +15,13 @@
         <item name="colorIlloBg3">#3C4043</item>
         <item name="colorIlloCoreTertiary2">#81C995</item>
     </style>
+
+    <style name="IllustrationTheme" parent="IllustrationThemeDefaults">
+        <item name="colorIlloCoreTheme0">@android:color/system_accent1_50</item>
+        <item name="colorIlloCoreTheme1">@android:color/system_accent1_600</item>
+        <item name="colorIlloCoreTheme2">@android:color/system_accent1_100</item>
+        <item name="colorIlloCoreTheme3">@android:color/system_accent1_800</item>
+        <item name="colorIlloBg3">@android:color/system_neutral2_100</item>
+        <item name="colorIlloCoreTertiary2">@android:color/system_accent3_200</item>
+    </style>
 </resources>

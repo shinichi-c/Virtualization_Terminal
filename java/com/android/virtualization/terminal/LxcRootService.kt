@@ -224,6 +224,95 @@ class LxcRootService : RootService() {
             }
         }
 
+        private fun escapeSingle(s: String): String = s.replace("'", "'\"'\"'")
+
+        override fun extractExt4ToDir(imagePath: String, rootfsDir: String): Int {
+            val imgFile = File(imagePath)
+            if (!imgFile.exists()) {
+                Log.e(TAG, "ext4 image not found: $imagePath")
+                return -1
+            }
+            val mntDir = "${rootfsDir}.mnt"
+            val script = """
+                set -e
+                IMG='${escapeSingle(imagePath)}'
+                DST='${escapeSingle(rootfsDir)}'
+                MNT='${escapeSingle(mntDir)}'
+                LOOP_DEV=""
+                cleanup() {
+                    umount -l "${'$'}MNT" 2>/dev/null || true
+                    if [ -n "${'$'}LOOP_DEV" ]; then
+                        losetup -d "${'$'}LOOP_DEV" 2>/dev/null || true
+                    fi
+                    rmdir "${'$'}MNT" 2>/dev/null || true
+                }
+                trap cleanup EXIT INT TERM
+
+                rm -rf "${'$'}DST" "${'$'}MNT"
+                mkdir -p "${'$'}DST" "${'$'}MNT"
+                chmod 0755 "${'$'}DST"
+
+                MOUNTED=0
+                if mount -t ext4 -o loop,ro,noload "${'$'}IMG" "${'$'}MNT" 2>/dev/null || \
+                   mount -t ext4 -o loop,ro "${'$'}IMG" "${'$'}MNT" 2>/dev/null; then
+                    MOUNTED=1
+                else
+                    if command -v losetup >/dev/null 2>&1; then
+                        LOOP_DEV="${'$'}(losetup -r -f --show "${'$'}IMG" 2>/dev/null || true)"
+                        if [ -z "${'$'}LOOP_DEV" ]; then
+                            LOOP_DEV="${'$'}(losetup -f --show "${'$'}IMG" 2>/dev/null || true)"
+                        fi
+                        if [ -n "${'$'}LOOP_DEV" ]; then
+                            if mount -t ext4 -o ro,noload "${'$'}LOOP_DEV" "${'$'}MNT" 2>/dev/null || \
+                               mount -t ext4 -o ro "${'$'}LOOP_DEV" "${'$'}MNT" 2>/dev/null; then
+                                MOUNTED=1
+                            fi
+                        fi
+                    fi
+                fi
+
+                if [ "${'$'}MOUNTED" -ne 1 ]; then
+                    for bb in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox busybox; do
+                        if [ -x "${'$'}bb" ]; then
+                            if "${'$'}bb" mount -t ext4 -o loop,ro,noload "${'$'}IMG" "${'$'}MNT" 2>/dev/null || \
+                               "${'$'}bb" mount -t ext4 -o loop,ro "${'$'}IMG" "${'$'}MNT" 2>/dev/null; then
+                                MOUNTED=1
+                                break
+                            fi
+                        fi
+                    done
+                fi
+
+                if [ "${'$'}MOUNTED" -ne 1 ]; then
+                    echo "FAILED_TO_MOUNT_EXT4"
+                    exit 2
+                fi
+
+                if cp -a "${'$'}MNT"/. "${'$'}DST"/ 2>/dev/null; then
+                    :
+                elif cp -a --no-preserve=xattr "${'$'}MNT"/. "${'$'}DST"/ 2>/dev/null; then
+                    :
+                else
+                    TAR_TOOL=""
+                    for t in /system/bin/tar /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox tar; do
+                        if [ -x "${'$'}t" ] || command -v "${'$'}t" >/dev/null 2>&1; then
+                            TAR_TOOL="${'$'}t"
+                            break
+                        fi
+                    done
+                    if [ -z "${'$'}TAR_TOOL" ]; then
+                        echo "NO_COPY_TOOL"
+                        exit 3
+                    fi
+                    case "${'$'}TAR_TOOL" in
+                        *busybox) (cd "${'$'}MNT" && "${'$'}TAR_TOOL" tar -cpf - .) | (cd "${'$'}DST" && "${'$'}TAR_TOOL" tar -xpf -) ;;
+                        *) (cd "${'$'}MNT" && "${'$'}TAR_TOOL" --numeric-owner -cpf - .) | (cd "${'$'}DST" && "${'$'}TAR_TOOL" --numeric-owner -xpf -) ;;
+                    esac
+                fi
+            """.trimIndent()
+            return runProcess(listOf("sh", "-c", script)).first
+        }
+
         companion object {
             private const val TAG = "LxcRootService"
         }

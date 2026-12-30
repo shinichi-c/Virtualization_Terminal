@@ -151,16 +151,24 @@ private fun InstallScreenHeader(
 
     val themedContext =
         remember(context) {
-            ContextThemeWrapper(context, IllustrationThemeR.style.IllustrationTheme)
+            ContextThemeWrapper(context, R.style.IllustrationTheme)
         }
 
-    CompositionLocalProvider(LocalContext provides themedContext) {
-        Image(
-            painter = painterResource(R.drawable.illo_terminal_installdata),
-            contentDescription = null,
-            modifier = Modifier.size(160.dp),
-        )
-    }
+    androidx.compose.ui.viewinterop.AndroidView(
+        factory = {
+            android.widget.ImageView(themedContext).apply {
+                val drawable =
+                    androidx.core.content.res.ResourcesCompat.getDrawable(
+                        themedContext.resources,
+                        R.drawable.illo_terminal_installdata,
+                        themedContext.theme,
+                    )
+                setImageDrawable(drawable)
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            }
+        },
+        modifier = Modifier.size(160.dp),
+    )
 
     if (showDescription) {
         Spacer(modifier = Modifier.height(24.dp))

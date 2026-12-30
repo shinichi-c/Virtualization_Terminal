@@ -97,8 +97,13 @@ internal class ImageArchive {
                 val conn = source.value.openConnection() as HttpURLConnection
                 try {
                     conn.requestMethod = "HEAD"
-                    conn.getInputStream()
-                    return conn.contentLength.toLong()
+                    conn.instanceFollowRedirects = true
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 10_000
+                    val code = conn.responseCode
+                    val len = conn.contentLengthLong
+                    Log.d(TAG, "HEAD ${source.value} -> HTTP $code, contentLength=$len")
+                    return if (code in 200..299 && len > 0L) len else -1L
                 } finally {
                     conn.disconnect()
                 }
@@ -144,6 +149,77 @@ internal class ImageArchive {
      * Installs this ImageArchive to a directory pointed by path. filter can be supplied to provide
      * an additional input stream which will be used during the installation.
      */
+    /**
+     * Downloads and extracts the tar.gz archive entries into [dir] without copying
+     * cidata.iso or writing the completion marker (used by LXC open-rootfs install).
+     */
+    fun extractArchiveOnly(
+        dir: Path,
+        filter: Function<InputStream, InputStream>?,
+    ): Flow<Long> = callbackFlow {
+        val job =
+            launch(Dispatchers.IO) {
+                val sourceString =
+                    when (source) {
+                        is PathSource -> source.value.toString()
+                        is UrlSource -> source.value.toString()
+                    }
+                Log.d(TAG, "Streaming archive to staging. source: $sourceString, dir: $dir")
+
+                try {
+                    val rawStream =
+                        when (source) {
+                            is UrlSource -> source.value.openStream()
+                            is PathSource -> FileInputStream(source.value.toFile())
+                        }
+                    val bufferedStream = BufferedInputStream(rawStream)
+                    val filteredStream = filter?.apply(bufferedStream) ?: bufferedStream
+                    val countingStream =
+                        CountingInputStream(filteredStream) { bytes ->
+                            if (!isActive) {
+                                throw CancellationException("Installation cancelled")
+                            }
+                            trySend(bytes)
+                        }
+
+                    TarArchiveInputStream(GzipCompressorInputStream(countingStream)).use { tarStream ->
+                        Files.createDirectories(dir)
+                        var entry: ArchiveEntry?
+                        while ((tarStream.nextEntry.also { entry = it }) != null) {
+                            val currentEntry = entry ?: continue
+                            if (
+                                currentEntry is TarArchiveEntry &&
+                                    (currentEntry.isSymbolicLink || currentEntry.isLink)
+                            ) {
+                                throw IOException(
+                                    "Symbolic or hard links are not allowed in tar archive: ${currentEntry.name}"
+                                )
+                            }
+                            val name = currentEntry.name.removePrefix("./")
+                            val to = dir.resolve(name).normalize()
+                            if (!to.startsWith(dir.normalize())) {
+                                throw IOException(
+                                    "tar entry escapes staging dir: ${currentEntry.name}"
+                                )
+                            }
+                            if (currentEntry.isDirectory) {
+                                Files.createDirectories(to)
+                                continue
+                            }
+                            to.parent?.let { Files.createDirectories(it) }
+                            Log.d(TAG, "Extracting $to")
+                            Files.copy(tarStream, to, StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    }
+                    close()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Extracting images.tar.gz to staging failed", e)
+                    close(e)
+                }
+            }
+        awaitClose { job.cancel() }
+    }
+
     fun installTo(
         context: Context,
         dir: Path,

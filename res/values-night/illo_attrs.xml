@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="IllustrationTheme" parent="IllustrationThemeDefaults">
+        <item name="colorIlloCoreTheme0">@android:color/system_accent1_900</item>
+        <item name="colorIlloCoreTheme1">@android:color/system_accent1_200</item>
+        <item name="colorIlloCoreTheme2">@android:color/system_accent1_700</item>
+        <item name="colorIlloCoreTheme3">@android:color/system_accent1_300</item>
+        <item name="colorIlloBg3">@android:color/system_neutral2_700</item>
+        <item name="colorIlloCoreTertiary2">@android:color/system_accent3_300</item>
+    </style>
+</resources>

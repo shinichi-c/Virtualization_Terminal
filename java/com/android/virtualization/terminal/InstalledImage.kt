@@ -21,7 +21,22 @@ public class InstalledImage private constructor(val installDir: Path) {
         val timestamp: ZonedDateTime,
     )
 
-    val buildInfo: BuildInfo? = null
+    val buildInfo: BuildInfo? by lazy { readBuildInfo() }
+
+    private fun readBuildInfo(): BuildInfo? {
+        val file = installDir.resolve("build_id")
+        if (!Files.exists(file)) return null
+        return try {
+            val raw = java.io.BufferedReader(java.io.FileReader(file.toFile())).use { it.readLine() } ?: return null
+            val pattern = """^(.*?)-(\d+)-(.*)$""".toRegex()
+            val m = pattern.find(raw) ?: return null
+            val (target, idStr, dateStr) = m.destructured
+            val fmt = java.time.format.DateTimeFormatter.ofPattern("EEE MMM dd HH:mm:ss z yyyy", java.util.Locale.US)
+            BuildInfo(raw, target, idStr.toInt(), ZonedDateTime.parse(dateStr, fmt))
+        } catch (_: Exception) {
+            null
+        }
+    }
     var cidataBuildId: String? = "lxc"
         private set
 

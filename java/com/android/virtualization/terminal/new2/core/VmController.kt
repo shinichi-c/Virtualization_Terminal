@@ -688,6 +688,8 @@ object VmController {
                     root.mkdirs(sharedDir, "0755")
                     root.mkdirs(runDir, "0700")
                     root.writeTextFile(configPath, LxcConfigGenerator.buildConfig(context))
+                    root.writeTextFile("$rootfsDir/etc/hostname", "${LxcConfigGenerator.CONTAINER_NAME}\n")
+                    root.writeTextFile("$rootfsDir/etc/hosts", LxcConfigGenerator.patchHostsContent(root.readTextFile("$rootfsDir/etc/hosts")))
                     installNoMemfdIfAvailable(root, rootfsDir)
                     installTtydIfNeeded(root, rootfsDir)
                     installGfxstreamIcdIfAvailable(root, rootfsDir)
@@ -778,10 +780,11 @@ object VmController {
                     val ttydCmd =
                         "LD_LIBRARY_PATH='$libDir' XDG_RUNTIME_DIR='$runDir' TMPDIR='$runDir' '$attachBin' -n '$name' -P '$lxcPath' -- " +
                         "env -u LD_LIBRARY_PATH PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp " +
+                        "HOSTNAME=${LxcConfigGenerator.CONTAINER_NAME} " +
                         "XKB_CONFIG_ROOT=/mnt/wayland/xkb XDG_RUNTIME_DIR=/mnt/wayland/xdg WAYLAND_DISPLAY=/mnt/wayland/wayland-0 " +
                         "${kumquatEnv}VK_ICD_FILENAMES=$icd BROWSER=/usr/local/bin/xdg-open " +
                         "GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1 " +
-                        "/bin/sh -c 'chmod 777 /mnt/wayland 2>/dev/null || true; chmod 700 /mnt/wayland/xdg 2>/dev/null || true; " +
+                        "/bin/sh -c 'hostname ${LxcConfigGenerator.CONTAINER_NAME} 2>/dev/null || true; chmod 777 /mnt/wayland 2>/dev/null || true; chmod 700 /mnt/wayland/xdg 2>/dev/null || true; " +
                         "chmod 666 /mnt/wayland/wayland-0 2>/dev/null || true; " +
                         "pkill -9 -x ttyd 2>/dev/null || true; rm -f /mnt/wayland/ttyd.sock /tmp/ttyd.log; " +
                         "if command -v ttyd >/dev/null 2>&1; then " +

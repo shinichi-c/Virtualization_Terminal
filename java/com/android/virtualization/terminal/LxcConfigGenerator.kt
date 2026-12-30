@@ -4,7 +4,7 @@ import android.content.Context
 import java.io.File
 
 object LxcConfigGenerator {
-    const val CONTAINER_NAME = "ubuntu"
+    const val CONTAINER_NAME = "debian"
 
     fun lxcBaseDir(context: Context): File = File(context.filesDir, "linux")
     fun containerDir(context: Context): File = File(lxcBaseDir(context), CONTAINER_NAME)
@@ -65,6 +65,7 @@ object LxcConfigGenerator {
             lxc.environment = BROWSER=/usr/local/bin/xdg-open
             lxc.environment = PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
             lxc.environment = HOME=/root
+            lxc.environment = HOSTNAME=$CONTAINER_NAME
         """.trimIndent() + "\n"
     }
 
@@ -100,7 +101,39 @@ object LxcConfigGenerator {
             SDL_VIDEODRIVER=wayland
             MOZ_ENABLE_WAYLAND=1
             BROWSER=/usr/local/bin/xdg-open
+            HOSTNAME=$CONTAINER_NAME
         """.trimIndent() + "\n"
+    }
+
+    fun patchHostsContent(existing: String): String {
+        var text = existing
+            .replace("LXC_NAME", CONTAINER_NAME)
+            .replace("LXCNAME", CONTAINER_NAME)
+            .replace("lxcname", CONTAINER_NAME)
+        if (!text.contains("127.0.0.1")) {
+            text = "127.0.0.1\tlocalhost $CONTAINER_NAME\n" + text
+        } else if (!text.lines().any { it.startsWith("127.0.0.1") && it.contains(CONTAINER_NAME) }) {
+            text = text.trimEnd() + "\n127.0.1.1\t$CONTAINER_NAME\n"
+        }
+        if (!text.contains("::1")) {
+            text = text.trimEnd() + "\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+        }
+        return text.trimEnd() + "\n"
+    }
+
+    fun neutralizeFstab(existing: String): String {
+        return existing.lineSequence().joinToString("\n") { line ->
+            val t = line.trim()
+            val isVmMount = t.isNotEmpty() && !t.startsWith("#") && (
+                t.contains("/dev/vd") ||
+                t.contains("LABEL=") ||
+                t.contains("PARTLABEL=") ||
+                t.contains("UUID=") ||
+                t.contains("cidata") ||
+                t.contains("virtiofs")
+            )
+            if (isVmMount) "# [lxc-disabled] $line" else line
+        } + "\n"
     }
 
     /** Python 3 stdlib guest daemon speaking JSON-lines over /mnt/wayland/agent.sock */

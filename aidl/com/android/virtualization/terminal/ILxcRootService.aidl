@@ -19,4 +19,5 @@ interface ILxcRootService {
     int unmountPath(String target);
     int attachUsbNode(String name, String lxcPath, String nativeLibDir, String rootfsDir, String devicePath);
     int detachUsbNode(String name, String lxcPath, String rootfsDir, String devicePath);
+    int extractExt4ToDir(String imagePath, String rootfsDir);
 }
