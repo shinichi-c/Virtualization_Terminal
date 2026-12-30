@@ -17,7 +17,6 @@ package com.android.virtualization.terminal.new2.ui
 
 import android.app.Activity
 import android.app.ActivityManager
-import android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM
 import android.content.Context
 import android.graphics.drawable.ColorDrawable
 import android.provider.Settings
@@ -132,6 +131,7 @@ import com.android.virtualization.terminal.new2.ui.main.TerminalTabInfo
 import com.android.virtualization.terminal.new2.ui.main.ThemeViewModel
 import kotlinx.coroutines.flow.collect
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -197,7 +197,7 @@ fun MainScreen(viewModel: MainViewModel) {
     val configuration = LocalConfiguration.current
     val isLargeScreen = configuration.screenWidthDp >= 600 && configuration.screenHeightDp >= 600
     val isFreeformWindow =
-        configuration.windowConfiguration.windowingMode == WINDOWING_MODE_FREEFORM
+        WindowInsets.isCaptionBarVisible
 
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     // Handle snackbar messages from MainViewModel, such as theme import errors via

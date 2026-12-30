@@ -22,13 +22,15 @@ use smithay::reexports::wayland_server::{
     protocol::wl_output::WlOutput,
     protocol::wl_surface::WlSurface,
 };
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
-use smithay::{delegate_data_device, delegate_output, delegate_seat, delegate_shm};
+use smithay::{delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat, delegate_shm};
 
 use crate::messages::WlCompositorToHostMessage;
 use crate::wlcompositor::state::CompositorThreadMessage;
@@ -51,6 +53,21 @@ impl SeatHandler for Compositor {
 impl ShmHandler for Compositor {
     fn shm_state(&self) -> &ShmState {
         &self.shm_state
+    }
+}
+
+impl DmabufHandler for Compositor {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        _dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        let _ = notifier.successful::<Compositor>();
     }
 }
 
@@ -111,4 +128,5 @@ impl ClientData for DelegateClientState {
 delegate_output!(Compositor);
 delegate_data_device!(Compositor);
 delegate_shm!(Compositor);
+delegate_dmabuf!(Compositor);
 delegate_seat!(Compositor);

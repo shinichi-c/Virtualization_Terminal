@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="colorIlloCoreTheme0" format="color" />
+    <attr name="colorIlloCoreTheme1" format="color" />
+    <attr name="colorIlloCoreTheme2" format="color" />
+    <attr name="colorIlloCoreTheme3" format="color" />
+    <attr name="colorIlloBg3" format="color" />
+    <attr name="colorIlloCoreTertiary2" format="color" />
+
+    <style name="IllustrationThemeDefaults">
+        <item name="colorIlloCoreTheme0">#D3E3FD</item>
+        <item name="colorIlloCoreTheme1">#669DF6</item>
+        <item name="colorIlloCoreTheme2">#4285F4</item>
+        <item name="colorIlloCoreTheme3">#1967D2</item>
+        <item name="colorIlloBg3">#3C4043</item>
+        <item name="colorIlloCoreTertiary2">#81C995</item>
+    </style>
+</resources>

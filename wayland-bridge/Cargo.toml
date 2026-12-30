@@ -1,0 +1,33 @@
+[package]
+name = "wayland_android_bridge"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+name = "wayland_android_bridge"
+crate-type = ["cdylib"]
+
+[dependencies]
+android_rs = { path = "../libandroid_rs" }
+android_logger = "0.14"
+log = "0.4"
+jni = "0.22"
+dashmap = "6"
+calloop = "0.14"
+evdev = "0.13"
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
+wayland-server = "0.31"
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "backend_vulkan"] }
+foldhash = "0.1"
+smallvec = "1"
+serde = { version = "1", features = ["derive"] }
+vulkano = "0.33"
+ash = "0.37"
+parking_lot = "0.12"
+ahash = "0.8"
+rustix = { version = "1.0", features = ["fs", "mm"] }
+nix = { version = "0.31", features = ["fs", "mman"] }
+thiserror = "2"
+bytemuck = { version = "1", features = ["derive"] }

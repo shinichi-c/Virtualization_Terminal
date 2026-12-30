@@ -189,6 +189,9 @@ pub fn compositor_native_entry(files_dir: String, dpi: i32) {
                             }
                         },
                         AndroidMouseEvent::ButtonPress(mask, point) => {
+                            if let Some(surf) = surface {
+                                app.host_req_cursor_moved(surf, point.px, point.py, point.time, meta_state_raw);
+                            }
                             // Detect the difference in mask from previous and issue events
                             let pressed_button_list = app.host_map_mouse_button_pressed(mask.mask);
                             log::debug!("press list = {:?}", pressed_button_list.clone());
@@ -200,6 +203,9 @@ pub fn compositor_native_entry(files_dir: String, dpi: i32) {
                             app.host_req_mouse_frame();
                         },
                         AndroidMouseEvent::ButtonRelease(mask, point) => {
+                            if let Some(surf) = surface {
+                                app.host_req_cursor_moved(surf, point.px, point.py, point.time, meta_state_raw);
+                            }
                             // Same as the press event
                             let released_button_list = app.host_map_mouse_button_release(mask.mask);
                             log::debug!("release list = {:?}", released_button_list.clone());

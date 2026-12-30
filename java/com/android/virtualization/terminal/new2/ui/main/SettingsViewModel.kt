@@ -282,10 +282,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         if (type != VmController.graphicsAccelerationType) {
             VmController.setGraphicsAccelerationType(type)
             _graphicsAccelerationType.value = type
-            // TODO(b/539486562): Remove auto-disable when 2D+cross-domain support is fixed.
-            if (type == GraphicsManager.AccelerationType.Lavapipe) {
-                setWaylandBridgeEnabled(false)
-            }
+
             _showRebootDialog.value = true
         }
     }

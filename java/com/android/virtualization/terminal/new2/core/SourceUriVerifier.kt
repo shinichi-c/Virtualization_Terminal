@@ -75,28 +75,28 @@ object SourceUriVerifier {
         val (authority, uriUserId) = parsedUri!!
 
         val myUid = Process.myUid()
-        val contextUser = context.user
-        val callingUser = UserHandle.getUserHandleForUid(callingUid)
+        val contextUserId = myUid / 100000
+        val callingUserId = callingUid / 100000
         // The user that ContentResolver will actually target when opening this URI.
-        // If no userId is specified in the URI, ContentResolver defaults to contextUser.
-        val uriUser = uriUserId?.let { UserHandle.of(it) } ?: contextUser
+        // If no userId is specified in the URI, ContentResolver defaults to contextUserId.
+        val targetUriUserId = uriUserId ?: contextUserId
 
         // 2. Cross-User DLP Guard: Enforce that the URI's target user matches the caller's user.
         // An external caller in User 10 must NEVER be allowed to target User 0 (either implicitly
         // by omitting the userId prefix or explicitly via '0@authority').
-        if (callingUid != myUid && uriUser != callingUser) {
+        if (callingUid != myUid && targetUriUserId != callingUserId) {
             return VerificationResult.Rejected(
-                "Cross-user URI mismatch: caller is in user ${callingUser.identifier} " +
-                    "but URI targets user ${uriUser.identifier} (URI: $uri)"
+                "Cross-user URI mismatch: caller is in user $callingUserId " +
+                    "but URI targets user $targetUriUserId (URI: $uri)"
             )
         }
 
         // 3. TerminalApp User Guard: If TerminalApp does not have INTERACT_ACROSS_USERS,
         // it cannot read URIs in other users even if the caller is in that user.
-        if (callingUser != contextUser && !hasInteractAcrossUsersPermission(context)) {
+        if (callingUserId != contextUserId && !hasInteractAcrossUsersPermission(context)) {
             return VerificationResult.Rejected(
-                "TerminalApp in user ${contextUser.identifier} cannot access URI in user " +
-                    "${callingUser.identifier} without INTERACT_ACROSS_USERS permission"
+                "TerminalApp in user $contextUserId cannot access URI in user " +
+                    "$callingUserId without INTERACT_ACROSS_USERS permission"
             )
         }
 
@@ -252,14 +252,12 @@ object SourceUriVerifier {
     @VisibleForTesting
     internal fun isProviderOwnedBy(context: Context, authority: String, targetUid: Int): Boolean {
         return try {
-            val targetUser = UserHandle.getUserHandleForUid(targetUid)
-            // Optimization: Reuse context if targetUser is the same as the current context's user
-            val userContext =
-                if (targetUser == context.user) {
-                    context
-                } else {
-                    context.createContextAsUser(targetUser, 0)
-                }
+            val targetUserId = targetUid / 100000
+            val contextUserId = Process.myUid() / 100000
+            if (targetUserId != contextUserId) {
+                return false
+            }
+            val userContext = context
             val pm = userContext.packageManager
 
             val providerInfo =
@@ -304,10 +302,10 @@ object SourceUriVerifier {
 
     private fun hasInteractAcrossUsersPermission(context: Context): Boolean {
         return try {
-            context.checkSelfPermission(android.Manifest.permission.INTERACT_ACROSS_USERS) ==
+            context.checkSelfPermission("android.permission.INTERACT_ACROSS_USERS") ==
                 PackageManager.PERMISSION_GRANTED ||
                 context.checkSelfPermission(
-                    android.Manifest.permission.INTERACT_ACROSS_USERS_FULL
+                    "android.permission.INTERACT_ACROSS_USERS_FULL"
                 ) == PackageManager.PERMISSION_GRANTED
         } catch (e: Exception) {
             false

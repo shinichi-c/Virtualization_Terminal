@@ -118,7 +118,7 @@ pub fn handle_android_motion_event(
             {
                 AndroidButtonMask { mask: motion_event.button_state() }
             } else {
-                AndroidButtonMask { mask: 0 }
+                AndroidButtonMask { mask: android_rs::AMOTION_EVENT_BUTTON_PRIMARY as u32 }
             };
 
             log::debug!(
@@ -129,7 +129,7 @@ pub fn handle_android_motion_event(
             log::debug!("likely this should translate into motion + button smithay events");
             Some(AndroidMouseEvent::ButtonPress(button_mask, input_point))
         }
-        android_rs::AMOTION_EVENT_ACTION_UP | android_rs::AMOTION_EVENT_ACTION_BUTTON_RELEASE => {
+        android_rs::AMOTION_EVENT_ACTION_UP | android_rs::AMOTION_EVENT_ACTION_BUTTON_RELEASE | android_rs::AMOTION_EVENT_ACTION_CANCEL => {
             let button_mask = if source == android_rs::AINPUT_SOURCE_MOUSE
                 || source == android_rs::AINPUT_SOURCE_TOUCHPAD
             {

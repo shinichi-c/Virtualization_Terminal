@@ -132,7 +132,7 @@ class MainViewModel(application: Application, savedStateHandle: SavedStateHandle
     private val _isInstalled = MutableStateFlow(false)
     val isInstalled: StateFlow<Boolean> = _isInstalled.asStateFlow()
     private var customConfigPath: String? =
-        if (Build.isDebuggable()) savedStateHandle[MainActivity.EXTRA_CONFIG_PATH] else null
+        if (false) savedStateHandle[MainActivity.EXTRA_CONFIG_PATH] else null
 
     private val _tabBarState = MutableStateFlow(TabBarState())
     val tabBarState: StateFlow<TabBarState> = _tabBarState.asStateFlow()
@@ -317,7 +317,7 @@ class MainViewModel(application: Application, savedStateHandle: SavedStateHandle
     }
 
     fun handleIntent(intent: Intent) {
-        if (Build.isDebuggable()) {
+        if (false) {
             customConfigPath = intent.getStringExtra(MainActivity.EXTRA_CONFIG_PATH)
         }
         if (intent.action == MainActivity.ACTION_NEW_WINDOW) {

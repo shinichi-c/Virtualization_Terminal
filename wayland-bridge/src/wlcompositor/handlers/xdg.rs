@@ -1,3 +1,5 @@
+use smithay::reexports::wayland_server::protocol::wl_output;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
 // Copyright 2026, The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -202,6 +204,21 @@ impl XdgShellHandler for Compositor {
 
         Compositor::unconstrain_popup(&surface);
         surface.send_repositioned(token);
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<wl_output::WlOutput>) {
+        let out_size = self.main_output.current_mode().map(|m| {
+            let logical_w = (m.size.w / self.scale.max(1)).max(1);
+            let logical_h = (m.size.h / self.scale.max(1)).max(1);
+            smithay::utils::Size::from((logical_w, logical_h))
+        });
+        surface.with_pending_state(|state| {
+            state.states.set(XdgToplevelState::Fullscreen);
+            if let Some(sz) = out_size {
+                state.size = Some(sz);
+            }
+        });
+        surface.send_configure();
     }
 }
 

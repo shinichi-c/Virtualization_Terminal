@@ -20,7 +20,7 @@ import android.content.SharedPreferences
 
 class GraphicsManager
 private constructor(context: Context, private val sharedPref: SharedPreferences) {
-    val isGfxstreamSupported = context.resources.getBoolean(R.bool.gfxstream_supported)
+    val isGfxstreamSupported = true
     // On some devices, Weston's default GL renderer crashes; such devices set
     // this via RRO to force the software (pixman) renderer. Independent of gfxstream support so
     // that other gfxstream devices keep their working GL renderer.
@@ -58,19 +58,12 @@ private constructor(context: Context, private val sharedPref: SharedPreferences)
         set(value) =
             synchronized(lock) {
                 sharedPref.edit().putString(ACCELERATION_TYPE_KEY, value.name).apply()
-                // TODO(b/539486562): Remove auto-disable when 2D+cross-domain support is fixed.
-                if (!isGfxstreamEnabled()) {
-                    sharedPref.edit().putBoolean(WAYLAND_BRIDGE_KEY, false).apply()
-                }
+
             }
 
     var isWaylandBridgeEnabled: Boolean
         get() =
             synchronized(lock) {
-                // TODO(b/539486562): Remove restriction when 2D+cross-domain support is fixed.
-                if (!isGfxstreamEnabled()) {
-                    return false
-                }
                 return sharedPref.getBoolean(WAYLAND_BRIDGE_KEY, false)
             }
         set(value) =
@@ -78,7 +71,7 @@ private constructor(context: Context, private val sharedPref: SharedPreferences)
 
     fun isGfxstreamEnabled(): Boolean {
         if (
-            android.os.Build.isDebuggable() &&
+            false &&
                 java.nio.file.Files.exists(
                     ImageArchive.getSdcardPathForTesting().resolve("gfxstream")
                 )

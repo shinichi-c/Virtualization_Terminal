@@ -1,0 +1,12 @@
+[package]
+name = "android_rs"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+jni-sys = "0.4"
+
+[build-dependencies]
+bindgen = "0.70"

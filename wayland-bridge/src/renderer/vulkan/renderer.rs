@@ -21,7 +21,7 @@ use vulkano::command_buffer::allocator::{
 use vulkano::command_buffer::{AutoCommandBufferBuilder, SubmitInfo};
 use vulkano::descriptor_set::allocator::StandardDescriptorSetAllocator;
 use vulkano::device::{
-    Device, DeviceCreateInfo, DeviceExtensions, Features, Queue, QueueCreateFlags, QueueCreateInfo,
+    Device, DeviceCreateInfo, DeviceExtensions, Features, Queue, QueueCreateInfo,
     QueueFlags, physical::PhysicalDevice, physical::PhysicalDeviceType,
 };
 use vulkano::instance::{Instance, InstanceCreateInfo, InstanceExtensions};
@@ -123,14 +123,33 @@ impl HostRenderer {
         let graphics_queue_family = found_queue_family.unwrap();
 
         let queue_create_info = QueueCreateInfo {
-            flags: QueueCreateFlags::empty(),
             queue_family_index: graphics_queue_family.try_into()?,
             queues: [0.5].to_vec(),
             ..Default::default()
         };
 
-        let enabled_device_extensions =
-            DeviceExtensions { khr_swapchain: true, ..Default::default() };
+        let supported = selected_device.supported_extensions();
+        let can_dmabuf = supported.khr_external_memory
+            && supported.khr_external_memory_fd
+            && supported.ext_external_memory_dma_buf;
+        let can_drm_mod = can_dmabuf
+            && supported.ext_image_drm_format_modifier
+            && supported.khr_bind_memory2
+            && supported.khr_get_memory_requirements2
+            && supported.khr_image_format_list
+            && supported.khr_sampler_ycbcr_conversion;
+        let enabled_device_extensions = DeviceExtensions {
+            khr_swapchain: true,
+            khr_external_memory: can_dmabuf,
+            khr_external_memory_fd: can_dmabuf,
+            ext_external_memory_dma_buf: can_dmabuf,
+            ext_image_drm_format_modifier: can_drm_mod,
+            khr_bind_memory2: can_drm_mod,
+            khr_get_memory_requirements2: can_drm_mod,
+            khr_image_format_list: can_drm_mod,
+            khr_sampler_ycbcr_conversion: can_drm_mod,
+            ..Default::default()
+        };
 
         let enabled_device_features = Features { ..Default::default() };
 
@@ -251,6 +270,17 @@ impl HostRenderer {
                 // We can simply ignore the alpha component for the xrgb portion
                 vulkano::format::Format::B8G8R8A8_SRGB
             }
+            _ => vulkano::format::Format::B8G8R8A8_SRGB,
+        }
+    }
+
+    pub fn vk_format_for_drm(fourcc: u32) -> vulkano::format::Format {
+        // FourCC little-endian codes:
+        // AR24 = 0x34325241, XR24 = 0x34325258
+        // AB24 = 0x34324241, XB24 = 0x34324258
+        match fourcc {
+            0x34324241 | 0x34324258 => vulkano::format::Format::R8G8B8A8_SRGB,
+            0x34325241 | 0x34325258 => vulkano::format::Format::B8G8R8A8_SRGB,
             _ => vulkano::format::Format::B8G8R8A8_SRGB,
         }
     }

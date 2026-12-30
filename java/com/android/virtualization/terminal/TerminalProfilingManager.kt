@@ -65,12 +65,12 @@ object TerminalProfilingManager {
         // Register triggers for Anomaly and OOM
         val triggers = ArrayList<ProfilingTrigger>()
         try {
-            triggers.add(ProfilingTrigger.Builder(ProfilingTrigger.TRIGGER_TYPE_ANOMALY).build())
+            triggers.add(ProfilingTrigger.Builder(1).build())
         } catch (e: IllegalArgumentException) {
             Log.w(TAG, "Anomaly trigger is not supported/enabled on this device", e)
         }
         try {
-            triggers.add(ProfilingTrigger.Builder(ProfilingTrigger.TRIGGER_TYPE_OOM).build())
+            triggers.add(ProfilingTrigger.Builder(2).build())
         } catch (e: IllegalArgumentException) {
             Log.w(TAG, "OOM trigger is not supported/enabled on this device", e)
         }

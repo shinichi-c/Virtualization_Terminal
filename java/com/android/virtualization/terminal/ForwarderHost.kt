@@ -1,30 +1,33 @@
-/*
- * Copyright 2026 The Android Open Source Project
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
 package com.android.virtualization.terminal
 
+import android.util.Log
+
 object ForwarderHost {
-    init {
+    private const val TAG = "ForwarderHost"
+
+    val isNativeAvailable: Boolean = try {
         System.loadLibrary("forwarder_host_jni")
+        true
+    } catch (e: UnsatisfiedLinkError) {
+        Log.i(TAG, "libforwarder_host_jni not bundled; using LXC shared-netns mode")
+        false
     }
 
-    @JvmStatic external fun run(cid: Int, callback: ForwardingCallback?)
+    fun run(cid: Int, callback: ForwardingCallback?) {
+        if (isNativeAvailable) nativeRun(cid, callback)
+    }
 
-    @JvmStatic external fun shutdown()
+    fun shutdown() {
+        if (isNativeAvailable) nativeShutdown()
+    }
 
-    @JvmStatic external fun updateListeningPorts(ports: IntArray?)
+    fun updateListeningPorts(ports: IntArray?) {
+        if (isNativeAvailable) nativeUpdateListeningPorts(ports)
+    }
+
+    @JvmStatic private external fun nativeRun(cid: Int, callback: ForwardingCallback?)
+    @JvmStatic private external fun nativeShutdown()
+    @JvmStatic private external fun nativeUpdateListeningPorts(ports: IntArray?)
 
     interface ForwardingCallback {
         fun onForwardingRequestReceived(guestTcpPort: Int, vsockPort: Int)

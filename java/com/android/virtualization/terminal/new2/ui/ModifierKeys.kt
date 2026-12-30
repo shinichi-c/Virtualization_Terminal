@@ -293,7 +293,7 @@ private fun ModifierKeyButton(
                     interactionSource = remember { MutableInteractionSource() },
                     enabled = true,
                     onInitialPress = {
-                        haptic.performHapticFeedback(HapticFeedbackType.KeyboardTap)
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onKeyAction(key, KeyEvent.ACTION_DOWN)
                     },
                     onRepeatPress = { onKeyAction(key, KeyEvent.ACTION_DOWN) },

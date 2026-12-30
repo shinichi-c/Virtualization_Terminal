@@ -22,6 +22,7 @@ use crate::wlcompositor::state::{CompositorMessage, CompositorThreadMessage};
 use foldhash::HashMap;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format;
 
+use crate::renderer::vulkan::buffer_import::dmabuf::import_buffer as import_dmabuf_buffer;
 use crate::renderer::vulkan::buffer_import::shm::import_buffer;
 use crate::renderer::vulkan::pipeline_manager::instance::RendererVkInstance;
 use crate::renderer::vulkan::pipeline_manager::uniform::RendererVkUniform;
@@ -98,7 +99,14 @@ impl WlHostApplication {
                 HostBufferReference::NullBuffer => Format::Bgra8888,
                 HostBufferReference::Buffer(buffer) => {
                     if let Some(format) = self.buffer_id_map.get(buffer) {
-                        Format::try_from(format.info.format).unwrap_or(Format::Bgra8888)
+                        if format.info.dmabuf.is_some() {
+                            match format.info.format {
+                                0x3432_5241 | 0x3432_4241 => Format::Argb8888,
+                                _ => Format::Xrgb8888,
+                            }
+                        } else {
+                            Format::try_from(format.info.format).unwrap_or(Format::Bgra8888)
+                        }
                     } else {
                         Format::Bgra8888
                     }
@@ -201,14 +209,23 @@ impl WlHostApplication {
                 self.message_to_compositor(release);
             } else if let Some(host_surface) = self.surface_id_map.get_mut(&surface_id) {
                 // We can issue the copy here
-                if let Some(buffer_map) = self.buffer_id_map.get(&buffer_id) {
-                    if let Some(backing_store) = host_surface.backing_store.as_ref() {
-                        // Import the buffer
-                        let import_result = import_buffer(
-                            &mut host_surface.surface_resources,
-                            backing_store,
-                            buffer_map,
-                        );
+                if let Some(buffer_map) = self.buffer_id_map.get_mut(&buffer_id) {
+                    if let Some(backing_store) = host_surface.backing_store.as_mut() {
+                        // Import the buffer (dma_buf zero-copy or SHM copy)
+                        let import_result = if buffer_map.info.dmabuf.is_some() {
+                            let allocator = self
+                                .renderer
+                                .as_ref()
+                                .expect("Renderer missing during dmabuf import")
+                                .allocator();
+                            import_dmabuf_buffer(&allocator, backing_store, buffer_map)
+                        } else {
+                            import_buffer(
+                                &mut host_surface.surface_resources,
+                                backing_store,
+                                buffer_map,
+                            )
+                        };
 
                         self.message_to_compositor(WlHostToCompositorMessage::BufferRelease(
                             buffer_id,
@@ -216,7 +233,7 @@ impl WlHostApplication {
                         if let Err(err) = import_result {
                             // TODO: Probably a better idea to fill the backing store with red
                             // instead
-                            log::error!("SHM import failure: {}", err);
+                            log::error!("Buffer import failure: {}", err);
                         }
                     }
                 }
@@ -364,12 +381,18 @@ impl WlHostApplication {
                 host_surface.buffer_size = buffer_size;
                 host_surface.offsets = raw_offset;
 
-                // Update this instance buffer as appropriate
+                let is_window = commit_info.host_surface_type == WlHostSurfaceType::Window;
+                let sc_size = host_surface.host_renderer_swapchain_size();
+                let (draw_w, draw_h) = if is_window && sc_size[0] > 0 && sc_size[1] > 0 {
+                    (sc_size[0], sc_size[1])
+                } else {
+                    (non_offseted_surface_size[0], non_offseted_surface_size[1])
+                };
                 host_surface.surface_resources.update_instance(RendererVkInstance {
-                    position_x: host_surface.offsets[0],
-                    position_y: host_surface.offsets[1],
-                    width: non_offseted_surface_size[0],
-                    height: non_offseted_surface_size[1],
+                    position_x: if is_window { 0 } else { host_surface.offsets[0] },
+                    position_y: if is_window { 0 } else { host_surface.offsets[1] },
+                    width: draw_w,
+                    height: draw_h,
                     u0: 0.0,
                     v0: 0.0,
                     u1: 1.0,

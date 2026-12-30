@@ -637,9 +637,7 @@ fun AdvancedPage(
             // TODO(b/539486562): Remove restriction when 2D+cross-domain support is fixed.
             val isGfxstreamSupported =
                 VmController.isGraphicsAccelerationSupported || VmController.isGfxstreamEnabled()
-            val isGfxstreamSelected =
-                (currentType == GraphicsManager.AccelerationType.Gfxstream) ||
-                    VmController.isGfxstreamEnabled()
+            val isGfxstreamSelected = true
 
             if (Application.waylandBridgeAvailable && isGfxstreamSupported) {
                 HorizontalDivider()
@@ -1535,7 +1533,7 @@ fun SharedFoldersPage(snackbarHostState: SnackbarHostState, isMobileMode: Boolea
             }
             val initialUri =
                 DocumentsContract.buildDocumentUri(
-                    DocumentsContract.EXTERNAL_STORAGE_PROVIDER_AUTHORITY,
+                    "com.android.externalstorage.documents",
                     "primary:${Environment.DIRECTORY_DOCUMENTS}",
                 )
             FilledTonalButton(

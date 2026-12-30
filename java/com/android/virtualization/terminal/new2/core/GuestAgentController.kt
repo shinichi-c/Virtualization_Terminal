@@ -19,8 +19,8 @@ import android.annotation.RequiresNoPermission
 import android.content.Context
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
-import android.system.virtualizationcommon.IGuestAgent
-import android.system.virtualmachine.VirtualMachine
+import com.android.virtualization.terminal.new2.core.LxcGuestAgent
+import com.android.virtualization.terminal.new2.core.LxcVmHandle
 import android.util.Log
 import com.android.virtualization.debian.aidl.IDebianService
 import com.android.virtualization.debian.aidl.IFileSystemObserverCallback
@@ -107,7 +107,7 @@ class GuestAgentController(
             }
         }
 
-    suspend fun start(vm: VirtualMachine, guestAgent: IGuestAgent, service: IDebianService) =
+    suspend fun start(vm: LxcVmHandle, guestAgent: LxcGuestAgent, service: IDebianService) =
         withContext(controlDispatcher) {
             Log.d(TAG, "Starting guest agent controller with AIDL")
 
@@ -266,7 +266,7 @@ class GuestAgentController(
         _ports.value = openPorts
     }
 
-    private fun startSftpServer(debianService: DebianServiceBase, vm: VirtualMachine) {
+    private fun startSftpServer(debianService: DebianServiceBase, vm: LxcVmHandle) {
         val sftpToken = java.util.UUID.randomUUID().toString()
         val callback = SftpServerCallback(this, vm, sftpToken, debianService)
 
@@ -279,7 +279,7 @@ class GuestAgentController(
 
     internal fun handleSftpServerStarted(
         port: Int,
-        vm: VirtualMachine,
+        vm: LxcVmHandle,
         sftpToken: String,
         startedService: DebianServiceBase,
     ) {
@@ -339,7 +339,7 @@ class GuestAgentController(
 
     private class SftpServerCallback(
         controller: GuestAgentController,
-        private val vm: VirtualMachine,
+        private val vm: LxcVmHandle,
         private val sftpToken: String,
         startedService: DebianServiceBase,
     ) : com.android.virtualization.debian.aidl.ISftpServerCallback.Stub() {

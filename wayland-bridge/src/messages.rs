@@ -13,10 +13,12 @@
 // limitations under the License.
 use crate::ffi::events::MetaState;
 
-use serde_derive::{Deserialize, Serialize};
+use crate::renderer::vulkan::surface::backing_store::DelegateRendererImage;
+use serde::{Deserialize, Serialize};
 use smithay::reexports::wayland_server::protocol::wl_output::Transform;
 use std::sync::Arc;
 use std::{os::fd::OwnedFd, os::raw::c_int};
+use vulkano::image::view::ImageView;
 use vulkano::swapchain::Swapchain;
 use vulkano::sync::fence::Fence;
 
@@ -24,6 +26,8 @@ use vulkano::sync::fence::Fence;
 pub struct WlBufferMapData {
     pub info: WlHostBufferInfo,
     pub fd: OwnedFd,
+    pub extra_fds: Vec<OwnedFd>,
+    pub cached_dmabuf_image: Option<(Arc<DelegateRendererImage>, Arc<ImageView<DelegateRendererImage>>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +105,22 @@ pub fn host_surface_type_for_role(role: WlSurfaceRole) -> WlHostSurfaceType {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct WlHostDmabufPlane {
+    pub fd: i32,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct WlHostDmabufInfo {
+    pub width: i32,
+    pub height: i32,
+    pub format: u32,
+    pub modifier: u64,
+    pub planes: Vec<WlHostDmabufPlane>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct WlHostBufferInfo {
     pub buffer_fd: i32,
     pub width: i32,
@@ -110,6 +130,8 @@ pub struct WlHostBufferInfo {
 
     // FourCC format
     pub format: u32,
+
+    pub dmabuf: Option<WlHostDmabufInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

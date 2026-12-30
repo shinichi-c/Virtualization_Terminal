@@ -178,7 +178,7 @@ internal data class ConfigJson(
                 val terminalUid = getTerminalUid(context)
                 if (sharedPath?.contains("emulated") == true) {
                     if (Environment.isExternalStorageManager()) {
-                        val currentUserId = context.userId
+                        val currentUserId = (android.os.Process.myUid() / 100000)
                         val path = "$sharedPath/$currentUserId"
                         return VirtualMachineCustomImageConfig.SharedPath(
                             path,
@@ -203,7 +203,7 @@ internal data class ConfigJson(
         fun getTerminalUid(context: Context): Int {
             return context
                 .getPackageManager()
-                .getPackageUidAsUser(context.getPackageName(), context.userId)
+                .getPackageUid(context.getPackageName(), 0)
         }
 
         companion object {
@@ -352,7 +352,7 @@ internal data class ConfigJson(
             val rules: Map<String, String> =
                 mapOf(
                     "\\\$PAYLOAD_DIR" to InstalledImage.getDefault(context).installDir.toString(),
-                    "\\\$USER_ID" to context.userId.toString(),
+                    "\\\$USER_ID" to (android.os.Process.myUid() / 100000).toString(),
                     "\\\$PACKAGE_NAME" to context.getPackageName(),
                     "\\\$APP_DATA_DIR" to context.getDataDir().toString(),
                 )

@@ -330,13 +330,13 @@ class TtydView @JvmOverloads constructor(context: Context, attrs: AttributeSet? 
 
     private fun updateFontSize() {
         evaluateJavascript(
-            "term.options.fontSize = $fontSize; window.dispatchEvent(new Event('resize'));",
+            "if (window.term) { window.term.options.fontSize = $fontSize; } window.dispatchEvent(new Event('resize'));",
             null,
         )
     }
 
     private fun propagateResize() {
-        evaluateJavascript("if (window.term) { window.dispatchEvent(new Event('resize')); }", null)
+        evaluateJavascript("window.dispatchEvent(new Event('resize'));", null)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -606,15 +606,19 @@ class TtydView @JvmOverloads constructor(context: Context, attrs: AttributeSet? 
                 """
                 (function() {
                     var notifyReady = function() {
-                        window.term.focus();
+                        if (window.term) window.term.focus();
                         window.TerminalApp.onTerminalReady();
                     };
                     var retryCount = $maxRetries;
+                    var termWait = 5;
                     var check = function() {
                         var xterm = document.querySelector('.terminal.xterm');
-                        if (window.term && xterm) {
+                        if (window.term || (xterm && termWait <= 0)) {
                             console.log("xterm found");
                             setTimeout(notifyReady, 500);
+                        } else if (xterm && termWait > 0) {
+                            termWait--;
+                            setTimeout(check, $retryDelay);
                         } else if (retryCount <= 0) {
                             console.log("xterm not found")
                             window.TerminalApp.showError();
@@ -630,6 +634,9 @@ class TtydView @JvmOverloads constructor(context: Context, attrs: AttributeSet? 
             view.evaluateJavascript(js, null)
             view.evaluateJavascript(autofocusFix, null)
             view.post { propagateResize() }
+            view.postDelayed({ propagateResize() }, 100)
+            view.postDelayed({ propagateResize() }, 300)
+            view.postDelayed({ propagateResize() }, 600)
         }
     }
 

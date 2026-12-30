@@ -1,20 +1,6 @@
-/*
- * Copyright (C) 2025 The Android Open Source Project
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
 package com.android.virtualization.terminal.new2.ui
 
+import android.content.Context
 import android.graphics.Matrix
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -42,7 +28,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.isCaptionBarVisible
-import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,7 +36,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.TouchApp
@@ -66,7 +50,9 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,22 +74,26 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.android.virtualization.terminal.Application
 import com.android.virtualization.terminal.DisplayProvider
 import com.android.virtualization.terminal.DisplaySurfaceView
 import com.android.virtualization.terminal.InputForwarder
 import com.android.virtualization.terminal.R
 import com.android.virtualization.terminal.new2.core.VmController
+import com.android.virtualization.terminal.new2.core.VmState
 import com.android.virtualization.terminal.new2.ui.main.DisplayState
 import com.android.virtualization.terminal.new2.ui.main.MainViewModel
 import com.android.virtualization.terminal.new2.ui.main.SettingsViewModel
@@ -116,11 +106,31 @@ import kotlinx.coroutines.launch
 fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val settingsViewModel: SettingsViewModel = viewModel()
     val resolution by settingsViewModel.displayResolution.collectAsStateWithLifecycle()
-    val vm = VmController.virtualMachine ?: return
-    val vmDisplayWidth = vm.config.customImageConfig?.displayConfig!!.width
-    val vmDisplayHeight = vm.config.customImageConfig?.displayConfig!!.height
+    val waylandMultiWindow by settingsViewModel.waylandBridgeEnabled.collectAsStateWithLifecycle()
+    val vmState by VmController.vmState.collectAsStateWithLifecycle()
+    val vm = VmController.lxcVm
+    if (vmState !is VmState.Running || vm == null) return
+
+    val context = LocalContext.current
+    val appContext = context.applicationContext as Application
+
+    if (waylandMultiWindow) {
+        Box(
+            modifier = modifier.fillMaxSize().background(Color.Black).padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "Multi-window Wayland is enabled.\nLaunch any Linux GUI app from the terminal to open it in its own window.",
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        }
+        return
+    }
 
     var displaySurfaceView by remember { mutableStateOf<DisplaySurfaceView?>(null) }
+    var toggledKeys by remember { mutableStateOf(setOf<ExtraKey>()) }
 
     val isImeVisible by viewModel.isImeVisible.collectAsStateWithLifecycle()
     val hasPhysicalKeyboard by viewModel.hasPhysicalKeyboard.collectAsStateWithLifecycle()
@@ -129,17 +139,33 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val isMouseLocked by viewModel.isMouseLocked.collectAsStateWithLifecycle()
     val useDisplayAsTouchpad by viewModel.useDisplayAsTouchpad.collectAsStateWithLifecycle()
     val hasMouse by viewModel.hasMouse.collectAsStateWithLifecycle()
-    val isWindowImeVisible = WindowInsets.isImeVisible
     val isWindowFocused = LocalWindowInfo.current.isWindowFocused
-    // isFocused is used to track whether the display surface is currently active and focused.
-    // This is necessary to gate IME visibility synchronization; only the focused view
-    // should update the global IME state to avoid infinite loops and race conditions.
     var isFocused by remember { mutableStateOf(false) }
 
-    LaunchedEffect(displaySurfaceView) {
-        if (displaySurfaceView != null) {
-            displaySurfaceView?.requestFocus()
+    DisposableEffect(Unit) {
+        Application.useEmbeddedDisplay = true
+        VmController.startDesktopSession()
+        onDispose {
+            if (toggledKeys.isNotEmpty()) {
+                val toRelease = toggledKeys
+                toggledKeys = emptySet()
+                val dsv = displaySurfaceView
+                if (dsv != null) {
+                    toRelease.forEach { mod ->
+                        mod.keyCode?.let { modCode ->
+                            val modScan = dsv.convertAndroidKeyCodeToEvdevScanCode(modCode)
+                            if (modScan != (-1).toShort()) {
+                                vm.sendKeyEvent(modScan, false)
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    LaunchedEffect(displaySurfaceView) {
+        displaySurfaceView?.requestFocus()
     }
 
     LaunchedEffect(displaySurfaceView, isImeVisible) {
@@ -151,13 +177,9 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
         }
     }
 
-    // requestPointerCapture() requires the window to be focused. We track isWindowFocused
-    // to ensure capture is re-gained when the activity is resumed, and to avoid
-    // calling it when the window is losing focus.
     LaunchedEffect(isMouseLocked, displaySurfaceView, isWindowFocused) {
         val dsv = displaySurfaceView ?: return@LaunchedEffect
         if (isMouseLocked && isWindowFocused) {
-            // Focus is required for pointer capture to succeed.
             dsv.requestFocus()
             dsv.requestPointerCapture()
         } else if (!isMouseLocked) {
@@ -172,7 +194,7 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     }
 
     ImeAwareContainer(
-        modifier = Modifier.background(Color.Black),
+        modifier = modifier.background(Color.Black),
         isFocused = isFocused,
         isFullscreen = isFullscreen,
         hasPhysicalKeyboard = hasPhysicalKeyboard,
@@ -182,13 +204,39 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 viewModel.setIsImeVisible(visible)
             }
         },
+        toggledKeys = toggledKeys,
         onKeyAction = { key, action ->
             val dsv = displaySurfaceView ?: return@ImeAwareContainer
+            if (TOGGLEABLE_KEYS.contains(key)) {
+                if (action == KeyEvent.ACTION_DOWN) {
+                    val adding = !toggledKeys.contains(key)
+                    toggledKeys = if (adding) toggledKeys + key else toggledKeys - key
+                    key.keyCode?.let {
+                        val scanCode = dsv.convertAndroidKeyCodeToEvdevScanCode(it)
+                        if (scanCode != (-1).toShort()) {
+                            vm.sendKeyEvent(scanCode, adding)
+                        }
+                    }
+                }
+                return@ImeAwareContainer
+            }
             val down = action == KeyEvent.ACTION_DOWN
             key.keyCode?.let {
                 val scanCode = dsv.convertAndroidKeyCodeToEvdevScanCode(it)
                 if (scanCode != (-1).toShort()) {
                     vm.sendKeyEvent(scanCode, down)
+                }
+            }
+            if (action == KeyEvent.ACTION_UP && toggledKeys.isNotEmpty()) {
+                val toRelease = toggledKeys
+                toggledKeys = emptySet()
+                toRelease.forEach { mod ->
+                    mod.keyCode?.let { modCode ->
+                        val modScan = dsv.convertAndroidKeyCodeToEvdevScanCode(modCode)
+                        if (modScan != (-1).toShort()) {
+                            vm.sendKeyEvent(modScan, false)
+                        }
+                    }
                 }
             }
         },
@@ -199,15 +247,12 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 isPanZoomMode = isPanZoomMode,
                 isMouseLocked = isMouseLocked,
                 hasMouse = hasMouse,
-                onTouchEvent = { event, contentSize ->
+                onTouchEvent = { event, _ ->
                     if (useDisplayAsTouchpad) {
                         vm.sendTrackpadEvent(event)
                     } else {
                         val matrix = Matrix()
-                        matrix.setScale(
-                            vmDisplayWidth.toFloat() / contentSize.width,
-                            vmDisplayHeight.toFloat() / contentSize.height,
-                        )
+                        matrix.setScale(resolution.scale, resolution.scale)
                         event.transform(matrix)
                         vm.sendMultiTouchEvent(event)
                     }
@@ -227,30 +272,35 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                                 isFocusableInTouchMode = true
                                 setOnFocusChangeListener { _, hasFocus ->
                                     isFocused = hasFocus
-                                    if (hasFocus && !hasPhysicalKeyboard) {
-                                        showSoftInput()
+                                }
+                            }
+                        mainView.onImeKeySent = {
+                            if (toggledKeys.isNotEmpty()) {
+                                val toRelease = toggledKeys
+                                toggledKeys = emptySet()
+                                toRelease.forEach { mod ->
+                                    mod.keyCode?.let { modCode ->
+                                        val modScan = mainView.convertAndroidKeyCodeToEvdevScanCode(modCode)
+                                        if (modScan != (-1).toShort()) {
+                                            vm.sendKeyEvent(modScan, false)
+                                        }
                                     }
                                 }
                             }
-                        val cursorView =
-                            SurfaceView(ctx).apply {
-                                layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
-                            }
+                        }
                         container.addView(mainView)
-                        container.addView(cursorView)
 
+                        val metrics = ctx.resources.displayMetrics
                         val displayProvider =
                             DisplayProvider(
                                 mainView,
-                                cursorView,
-                                vmDisplayWidth,
-                                vmDisplayHeight,
+                                null,
+                                metrics.widthPixels,
+                                metrics.heightPixels,
                                 resolution,
                                 vm.cid,
                             )
 
-                        // Use a dummy view for touch receiver to prevent InputForwarder from
-                        // overwriting our listener
                         val dummyView = View(ctx)
                         val inputForwarder =
                             InputForwarder(ctx, vm, dummyView, mainView, mainView) {
@@ -258,7 +308,6 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                             }
                         container.tag = Pair(inputForwarder, displayProvider)
                         displaySurfaceView = mainView
-
                         container
                     },
                     update = { view ->
@@ -272,12 +321,10 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                     },
                 )
             }
-            val hasPhysicalKeyboard by viewModel.hasPhysicalKeyboard.collectAsStateWithLifecycle()
             if (isMouseLocked && hasPhysicalKeyboard) {
                 Box(modifier = Modifier.padding(16.dp)) {
                     val text = stringResource(R.string.mouse_lock_release_hint)
-                    // Draw outline
-                    androidx.compose.material3.Text(
+                    Text(
                         text = text,
                         style =
                             TextStyle(
@@ -287,8 +334,7 @@ fun DisplayScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                                 color = Color.Black,
                             ),
                     )
-                    // Draw fill
-                    androidx.compose.material3.Text(
+                    Text(
                         text = text,
                         style =
                             TextStyle(
@@ -349,13 +395,10 @@ fun DisplayController(viewModel: MainViewModel) {
 
     val onAction = { action: () -> Unit ->
         action()
-        if (isFullscreen) {
-            isExpandedLocally = false
-        }
+        if (isFullscreen) isExpandedLocally = false
     }
 
     val isImeVisible by viewModel.isImeVisible.collectAsStateWithLifecycle()
-    val hasPhysicalKeyboard by viewModel.hasPhysicalKeyboard.collectAsStateWithLifecycle()
     val isPanZoomMode by viewModel.isPanZoomMode.collectAsStateWithLifecycle()
     val isMouseLocked by viewModel.isMouseLocked.collectAsStateWithLifecycle()
     val useDisplayAsTouchpad by viewModel.useDisplayAsTouchpad.collectAsStateWithLifecycle()
@@ -373,9 +416,7 @@ fun DisplayController(viewModel: MainViewModel) {
                             PointerEventType.Press -> isInteracting = true
                             PointerEventType.Exit,
                             PointerEventType.Release -> {
-                                if (event.changes.none { it.pressed }) {
-                                    isInteracting = false
-                                }
+                                if (event.changes.none { it.pressed }) isInteracting = false
                             }
                         }
                     }
@@ -397,28 +438,21 @@ fun DisplayController(viewModel: MainViewModel) {
                         onCheckedChange = { onAction { viewModel.setPanZoomMode(!isPanZoomMode) } },
                         pressedIcon = Icons.Filled.PanTool,
                         unpressedIcon = Icons.Outlined.PanTool,
-                        pressedContentDescription =
-                            stringResource(R.string.dispctrl_hint_exit_zoom),
-                        unpressedContentDescription =
-                            stringResource(R.string.dispctrl_hint_enter_zoom),
+                        pressedContentDescription = stringResource(R.string.dispctrl_hint_exit_zoom),
+                        unpressedContentDescription = stringResource(R.string.dispctrl_hint_enter_zoom),
                     )
                     DisplayControllerButton(
                         checked = isImeVisible,
                         onCheckedChange = { onAction { viewModel.setIsImeVisible(!isImeVisible) } },
                         pressedIcon = Icons.Filled.Keyboard,
                         unpressedIcon = Icons.Outlined.Keyboard,
-                        pressedContentDescription =
-                            stringResource(R.string.dispctrl_hint_hide_keyboard),
-                        unpressedContentDescription =
-                            stringResource(R.string.dispctrl_hint_show_keyboard),
+                        pressedContentDescription = stringResource(R.string.dispctrl_hint_hide_keyboard),
+                        unpressedContentDescription = stringResource(R.string.dispctrl_hint_show_keyboard),
                     )
 
                     val mouseControlIcons =
-                        if (hasMouse) {
-                            Icons.Filled.Mouse to Icons.Outlined.Mouse
-                        } else {
-                            Icons.Filled.TouchApp to Icons.Outlined.TouchApp
-                        }
+                        if (hasMouse) Icons.Filled.Mouse to Icons.Outlined.Mouse
+                        else Icons.Filled.TouchApp to Icons.Outlined.TouchApp
                     val mouseControlDescriptions =
                         if (hasMouse) {
                             stringResource(R.string.dispctrl_hint_release_mouse) to
@@ -432,11 +466,8 @@ fun DisplayController(viewModel: MainViewModel) {
                         checked = if (hasMouse) isMouseLocked else useDisplayAsTouchpad,
                         onCheckedChange = {
                             onAction {
-                                if (hasMouse) {
-                                    viewModel.setMouseLocked(!isMouseLocked)
-                                } else {
-                                    viewModel.setUseDisplayAsTouchpad(!useDisplayAsTouchpad)
-                                }
+                                if (hasMouse) viewModel.setMouseLocked(!isMouseLocked)
+                                else viewModel.setUseDisplayAsTouchpad(!useDisplayAsTouchpad)
                             }
                         },
                         pressedIcon = mouseControlIcons.first,
@@ -461,11 +492,8 @@ fun DisplayController(viewModel: MainViewModel) {
             DisplayControllerButton(
                 checked = isExpanded,
                 onCheckedChange = {
-                    if (isFullscreen) {
-                        isExpandedLocally = !isExpandedLocally
-                    } else {
-                        viewModel.toggleDisplay()
-                    }
+                    if (isFullscreen) isExpandedLocally = !isExpandedLocally
+                    else viewModel.toggleDisplay()
                 },
                 pressedIcon = Icons.Filled.Close,
                 unpressedIcon = Icons.Outlined.Monitor,
@@ -500,8 +528,7 @@ fun DisplayControllerButton(
     ) {
         Icon(
             imageVector = if (checked) pressedIcon else unpressedIcon,
-            contentDescription =
-                if (checked) pressedContentDescription else unpressedContentDescription,
+            contentDescription = if (checked) pressedContentDescription else unpressedContentDescription,
             modifier = Modifier.size(TOOLBAR_BTN_ICON_SIZE),
         )
     }
@@ -524,14 +551,11 @@ fun Viewport(
     val scope = rememberCoroutineScope()
     var animationJob by remember { mutableStateOf<Job?>(null) }
 
-    /** Updates the scale and offset based on the gesture event. */
     fun updateTransform(event: PointerEvent) {
         if (event.changes.any { it.isConsumed }) return
-
         val zoom = event.calculateZoom()
         val pan = event.calculatePan()
         val centroid = event.calculateCentroid(useCurrent = false)
-
         if (zoom == 1f && pan == Offset.Zero) return
 
         val currentScale = scale
@@ -539,17 +563,13 @@ fun Viewport(
         val zoomChange = newScale / currentScale
         scale = newScale
 
-        // Center of the content is the origin where the zoom is done
         val viewportCenter = Offset(size.width / 2f, size.height / 2f)
         val zoomCenter = viewportCenter + offset
         val centroidAfterZoom = (centroid - zoomCenter) * zoomChange + zoomCenter
-
-        // Adjust the offset to keep the centeroid at the same position
         val counterOffset = (centroid - centroidAfterZoom)
         offset = offset + pan + counterOffset
     }
 
-    /** Animates the offset to remain within visible bounds. */
     suspend fun clampOffset() {
         val maxX = size.width * (scale - 1) / 2f
         val minX = -maxX
@@ -572,36 +592,23 @@ fun Viewport(
         animationJob = launch { clampOffset() }
     }
 
-    /** Detect pinch in/out and panning gestures and adjust scale and offset of the content */
     val gestureHandler: suspend androidx.compose.ui.input.pointer.PointerInputScope.() -> Unit = {
         if (isPanZoomMode) {
-            // Manage the complete gesture lifecycle (Down -> Move -> Up) to synchronize inputs,
-            // handle animation interruptions, and trigger settling on release.
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false)
                 animationJob?.cancel()
                 do {
                     val event = awaitPointerEvent()
                     updateTransform(event)
-                    event.changes.forEach {
-                        if (it.positionChanged()) {
-                            it.consume()
-                        }
-                    }
+                    event.changes.forEach { if (it.positionChanged()) it.consume() }
                 } while (event.changes.any { it.pressed })
                 animationJob = scope.launch { clampOffset() }
             }
         }
     }
 
-    /**
-     * Transform touch coordinates from screen space to the zoomed/panned VM display coordinate
-     * space.
-     */
     val touchHandler = { event: MotionEvent ->
         if (event.isFromSource(InputDevice.SOURCE_MOUSE) && isMouseLocked && hasMouse) {
-            // When pointer is captured, mouse events should be handled by the underlying view's
-            // OnCapturedPointerListener (InputForwarder) instead of this touch handler.
             false
         } else if (!isPanZoomMode) {
             val centerX = size.width / 2f
@@ -629,7 +636,6 @@ fun Viewport(
     }
 
     Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
-        // Layer that does the translation for the content
         Box(
             modifier =
                 Modifier.fillMaxSize()
@@ -642,8 +648,6 @@ fun Viewport(
         ) {
             content()
         }
-        // Transparent layer that detects the gesture and adjusts the translation, and also does
-        // the inverse translation for touch events
         Box(
             modifier =
                 Modifier.fillMaxSize()

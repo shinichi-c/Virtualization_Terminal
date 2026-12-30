@@ -19,7 +19,7 @@ import android.annotation.RequiresNoPermission
 import android.content.Context
 import android.content.Intent
 import android.os.RemoteException
-import android.system.virtualizationcommon.IGuestAgent
+import com.android.virtualization.terminal.new2.core.LxcGuestAgent
 import android.util.Log
 import androidx.annotation.Keep
 import com.android.virtualization.debian.aidl.IDebianService
@@ -45,7 +45,7 @@ internal class DebianService(
     private val context: Context,
     private val scope: CoroutineScope,
     private val cid: Int,
-    private val guestAgent: IGuestAgent,
+    private val guestAgent: LxcGuestAgent,
     private val service: IDebianService,
 ) : DebianServiceBase {
     private val portsStateManager: PortsStateManager = PortsStateManager.getInstance(context)

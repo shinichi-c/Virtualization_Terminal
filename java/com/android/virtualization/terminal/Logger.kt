@@ -57,6 +57,24 @@ internal object Logger {
 
     private var consoleLoggingTask: CompletableFuture<Void>? = null
 
+    fun setupLxc(
+        context: Context,
+        vmName: String,
+        logStreamProvider: () -> InputStream,
+        executor: ExecutorService,
+    ) {
+        oomDetectedInCurrentSession = false
+        consoleLoggingTask = CompletableFuture<Void>()
+        consoleLoggingTask?.complete(null)
+        executor.execute {
+            try {
+                logStreamProvider().use { writeToLogd(it, vmName) }
+            } catch (e: Exception) {
+                Log.w(vmName, "Failed to log LXC output", e)
+            }
+        }
+    }
+
     fun setup(
         context: Context,
         vm: VirtualMachine,

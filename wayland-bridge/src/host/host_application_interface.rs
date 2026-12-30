@@ -84,8 +84,24 @@ impl WlHostApplication {
             let fd = borrowed.try_clone_to_owned();
             match fd {
                 Ok(owned) => {
-                    self.buffer_id_map
-                        .insert(id, WlBufferMapData { info: info.clone(), fd: owned });
+                    let mut extra_fds = Vec::new();
+                    if let Some(dmabuf) = &info.dmabuf {
+                        for plane in dmabuf.planes.iter().skip(1) {
+                            let b = unsafe { BorrowedFd::borrow_raw(plane.fd) };
+                            if let Ok(cloned) = b.try_clone_to_owned() {
+                                extra_fds.push(cloned);
+                            }
+                        }
+                    }
+                    self.buffer_id_map.insert(
+                        id,
+                        WlBufferMapData {
+                            info: info.clone(),
+                            fd: owned,
+                            extra_fds,
+                            cached_dmabuf_image: None,
+                        },
+                    );
                 }
                 Err(_error) => {
                     panic!(
@@ -499,6 +515,10 @@ impl WlHostApplication {
         let present_queue_family = self.renderer.as_ref().unwrap().present_queue_family();
         let surface_id = info.surface_id;
 
+        if let Some(host_surface) = self.surface_id_map.get_mut(&surface_id) {
+            host_surface.swapchain = None;
+        }
+
         let window_swapchain = HostRendererSwapchain::new(
             logical_device.physical_device().clone(),
             logical_device,
@@ -523,6 +543,27 @@ impl WlHostApplication {
                     );
                 }
                 host_surface.swapchain = Some(swapchain);
+                if width > 0 && height > 0 {
+                    host_surface.surface_resources.update_uniform(
+                        crate::renderer::vulkan::pipeline_manager::uniform::RendererVkUniform::new(
+                            width as f32,
+                            height as f32,
+                        ),
+                    );
+                    host_surface.surface_resources.update_instance(
+                        crate::renderer::vulkan::pipeline_manager::instance::RendererVkInstance {
+                            position_x: 0,
+                            position_y: 0,
+                            width,
+                            height,
+                            u0: 0.0,
+                            v0: 0.0,
+                            u1: 1.0,
+                            v1: 1.0,
+                        },
+                    );
+                    host_surface.inner_size = [width, height];
+                }
                 if host_surface.backing_store.is_some() && host_surface.can_do_update() {
                     log::info!(
                         "Swapchain attached and backing store present, triggering update for surface {}",
@@ -565,8 +606,31 @@ impl WlHostApplication {
         height: i32,
     ) {
         if let Some(host_surface) = self.surface_id_map.get_mut(&surface_id) {
+            let mut resized_now = false;
             if let Some(swapchain) = &mut host_surface.swapchain {
+                resized_now = swapchain.images_in_flight() == 0;
                 let _ = swapchain.resize(width, height);
+            }
+            if resized_now && width > 0 && height > 0 {
+                host_surface.surface_resources.update_uniform(
+                    crate::renderer::vulkan::pipeline_manager::uniform::RendererVkUniform::new(
+                        width as f32,
+                        height as f32,
+                    ),
+                );
+                host_surface.surface_resources.update_instance(
+                    crate::renderer::vulkan::pipeline_manager::instance::RendererVkInstance {
+                        position_x: 0,
+                        position_y: 0,
+                        width,
+                        height,
+                        u0: 0.0,
+                        v0: 0.0,
+                        u1: 1.0,
+                        v1: 1.0,
+                    },
+                );
+                host_surface.inner_size = [width, height];
             }
         }
     }

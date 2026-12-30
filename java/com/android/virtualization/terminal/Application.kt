@@ -106,7 +106,21 @@ public class Application : AndroidApplication() {
             Thread(
                 null,
                 {
-                    val xkbDestDir = java.io.File(filesDir, "xkb")
+                    val waylandDir = LxcConfigGenerator.waylandHostDir(this)
+                    if (!waylandDir.exists()) {
+                        waylandDir.mkdirs()
+                    }
+                    val xdgDir = java.io.File(waylandDir, "xdg")
+                    if (!xdgDir.exists()) {
+                        xdgDir.mkdirs()
+                    }
+                    try {
+                        android.system.Os.chmod(waylandDir.absolutePath, 0b111_111_111)
+                        android.system.Os.chmod(xdgDir.absolutePath, 0b111_000_000)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to chmod wayland dirs", e)
+                    }
+                    val xkbDestDir = java.io.File(waylandDir, "xkb")
                     val successMarker = java.io.File(xkbDestDir, ".success_version_$XKB_VERSION")
                     if (!successMarker.exists()) {
                         Log.i(TAG, "XKB assets missing or version mismatch. Re-copying...")
@@ -129,7 +143,9 @@ public class Application : AndroidApplication() {
                             val dpi = dm.densityDpi
 
                             waylandBridgeAvailable = true
-                            nativeEntry(filesDir.absolutePath, dpi)
+                            java.io.File(waylandDir, "wayland-0").delete()
+                            java.io.File(waylandDir, "wayland-0.lock").delete()
+                            nativeEntry(waylandDir.absolutePath, dpi)
                         } catch (e: Exception) {
                             Log.e(TAG, "Failed to start native JNI bridge", e)
                         }
@@ -248,6 +264,40 @@ public class Application : AndroidApplication() {
         }
     }
 
+
+    fun setEmbeddedSurface(surface: android.view.Surface?, format: Int = 0, width: Int = 0, height: Int = 0) {
+        embeddedSurface = surface
+        embeddedFormat = format
+        embeddedWidth = width
+        embeddedHeight = height
+        val id = embeddedActivityId
+        if (id != -1L && waylandBridgeAvailable) {
+            if (surface != null && surface.isValid) {
+                waylandSurfaceCreated(id, surface)
+            } else {
+                waylandSurfaceEventNoArg(id, 1)
+            }
+        }
+    }
+
+    fun onEmbeddedSurfaceChanged(format: Int, width: Int, height: Int) {
+        embeddedFormat = format
+        embeddedWidth = width
+        embeddedHeight = height
+        val id = embeddedActivityId
+        if (id != -1L && waylandBridgeAvailable) {
+            waylandSurfaceChanged(id, format, width, height)
+        }
+    }
+
+    fun onEmbeddedSurfaceDestroyed() {
+        embeddedSurface = null
+        val id = embeddedActivityId
+        if (id != -1L && waylandBridgeAvailable) {
+            waylandSurfaceEventNoArg(id, 1)
+        }
+    }
+
     companion object {
         private const val TAG = "VmTerminalApp"
         private const val XKB_VERSION = 1
@@ -265,9 +315,32 @@ public class Application : AndroidApplication() {
         var allWaylandWindows: ConcurrentSkipListMap<Long, WaylandWindow> = ConcurrentSkipListMap()
         var waylandBridgeAvailable = false
             private set
+        @Volatile var useEmbeddedDisplay: Boolean = true
+        @Volatile var embeddedActivityId: Long = -1L
+        @Volatile private var embeddedSurface: android.view.Surface? = null
+        @Volatile private var embeddedFormat: Int = 0
+        @Volatile private var embeddedWidth: Int = 0
+        @Volatile private var embeddedHeight: Int = 0
 
         @JvmStatic
         fun createWaylandActivity(widthInPixels: Int, heightInPixels: Int): Long {
+            if (useEmbeddedDisplay) {
+                val prevId = embeddedActivityId
+                val activityId = nextSurfaceRequestId.getAndAdd(1)
+                embeddedActivityId = activityId
+                val surf = embeddedSurface
+                if (waylandBridgeAvailable) {
+                    Handler(Looper.getMainLooper()).post {
+                        if (prevId != -1L && prevId != activityId) {
+                            appObject.waylandSurfaceEventNoArg(prevId, 1)
+                        }
+                        if (embeddedActivityId == activityId && surf != null && surf.isValid) {
+                            appObject.waylandSurfaceCreated(activityId, surf)
+                        }
+                    }
+                }
+                return activityId
+            }
             val intent = Intent(appObject, WaylandActivity::class.java)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
@@ -286,6 +359,9 @@ public class Application : AndroidApplication() {
         @JvmStatic
         @Synchronized
         fun closeWaylandActivity(id: Long) {
+            if (id == embeddedActivityId) {
+                embeddedActivityId = -1L
+            }
             // TODO(b/330257000): Remove this after upstream clean up as it is not used.
             val window = allWaylandWindows[id]
             window?.activity?.shutdown()
@@ -304,7 +380,7 @@ public class Application : AndroidApplication() {
             if (!waylandBridgeAvailable) {
                 return null
             }
-            val socketFile = File(context.filesDir, "wayland-0")
+            val socketFile = File(LxcConfigGenerator.waylandHostDir(context), "wayland-0")
             if (!socketFile.exists()) {
                 Log.e(TAG, "Wayland socket file not found: ${socketFile.absolutePath}")
                 return null

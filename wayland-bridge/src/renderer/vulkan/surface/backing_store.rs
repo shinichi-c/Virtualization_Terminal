@@ -96,6 +96,7 @@ pub struct DelegateRendererBackingStore {
     image: Arc<DelegateRendererImage>,
     image_view: Arc<ImageView<DelegateRendererImage>>,
     format: Format,
+    has_alpha_override: Option<bool>,
 }
 
 impl DelegateRendererBackingStore {
@@ -155,6 +156,7 @@ impl DelegateRendererBackingStore {
             image: image.clone(),
             image_view,
             format: fmt,
+            has_alpha_override: None,
         })
     }
 
@@ -163,9 +165,26 @@ impl DelegateRendererBackingStore {
     }
 
     pub fn has_alpha(&self) -> bool {
+        if let Some(alpha) = self.has_alpha_override {
+            return alpha;
+        }
         // The SHM/DmaBuf format should be used for this as
         // there are no (explicit) XRGB formats within Vulkan
         self.format == Format::Argb8888
+    }
+
+    pub fn set_imported_image(
+        &mut self,
+        image: Arc<DelegateRendererImage>,
+        image_view: Arc<ImageView<DelegateRendererImage>>,
+        width: i32,
+        height: i32,
+        has_alpha: bool,
+    ) {
+        self.image = image;
+        self.image_view = image_view;
+        self.image_size = [width, height];
+        self.has_alpha_override = Some(has_alpha);
     }
 
     pub fn resize(&mut self, width: i32, height: i32) -> Result<(), RendererError> {

@@ -71,6 +71,14 @@ impl Compositor {
     }
 
     pub fn on_resize(&mut self, surface_id: HostSurfaceId, new_dimensions: WlHostPhysicalSize) {
+        let out_w = (new_dimensions.width as i32).max(1);
+        let out_h = (new_dimensions.height as i32).max(1);
+        let out_mode = smithay::output::Mode {
+            size: Size::from((out_w, out_h)),
+            refresh: 60000,
+        };
+        self.main_output.change_current_state(Some(out_mode), None, None, None);
+        self.main_output.set_preferred(out_mode);
         // For a resize message, we generally need a shell object available to use for this
         // particular surface
         let surface_info = self.host_object_mapper.get_surface_info_from_id(surface_id);

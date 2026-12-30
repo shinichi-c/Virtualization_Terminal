@@ -1,0 +1,125 @@
+#!/bin/sh
+CONF="/etc/ferrochrome/display.conf"
+WAYLAND_BRIDGE=false
+GFXSTREAM=false
+FORCE_PIXMAN=true
+DISPLAY_WIDTH=1280
+DISPLAY_HEIGHT=720
+
+if [ -f "$CONF" ]; then
+    . "$CONF" 2>/dev/null || true
+    WAYLAND_BRIDGE="${wayland_bridge:-false}"
+    GFXSTREAM="${gfxstream_enabled:-false}"
+    FORCE_PIXMAN="${weston_force_pixman:-true}"
+    DISPLAY_WIDTH="${display_width:-1280}"
+    DISPLAY_HEIGHT="${display_height:-720}"
+fi
+
+# In multi-window Wayland mode, leave wayland-0 free for individual GUI apps
+if [ "$WAYLAND_BRIDGE" = "true" ]; then
+    chmod 777 /mnt/wayland 2>/dev/null || true
+    chmod 666 /mnt/wayland/wayland-0 2>/dev/null || true
+    exit 0
+fi
+
+export XDG_RUNTIME_DIR=/mnt/wayland/xdg
+export WAYLAND_DISPLAY=/mnt/wayland/wayland-0
+export XKB_CONFIG_ROOT=/mnt/wayland/xkb
+export TMPDIR=/tmp
+export BROWSER=/usr/local/bin/xdg-open
+if [ "$GFXSTREAM" = "true" ]; then
+    if [ -S /mnt/wayland/kumquat-gpu-0 ] && [ -f /usr/share/vulkan/icd.d/gfxstream_vk_icd.aarch64.json ]; then
+        export VIRTGPU_KUMQUAT=1
+        export VIRTGPU_KUMQUAT_SOCKET_PATH=/mnt/wayland/kumquat-gpu-0
+        export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/gfxstream_vk_icd.aarch64.json
+        export MESA_LOADER_DRIVER_OVERRIDE=zink
+    elif [ -f /usr/share/vulkan/icd.d/freedreno_icd.aarch64.json ]; then
+        export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
+    else
+        export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json
+    fi
+else
+    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json
+fi
+if [ -f /usr/local/lib/libnomemfd.so ]; then
+    export LD_PRELOAD=/usr/local/lib/libnomemfd.so
+fi
+
+mkdir -p /mnt/wayland/xdg
+chmod 700 /mnt/wayland/xdg 2>/dev/null || true
+chmod 777 /mnt/wayland 2>/dev/null || true
+
+# Wait briefly for Android's wayland-0 socket
+i=0
+while [ ! -S /mnt/wayland/wayland-0 ] && [ "$i" -lt 25 ]; do
+    sleep 0.2
+    i=$((i + 1))
+done
+chmod 666 /mnt/wayland/wayland-0 2>/dev/null || true
+
+PIDFILE=/tmp/weston_start.pid
+if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null || echo 999999)" 2>/dev/null; then
+    exit 0
+fi
+rm -f "$PIDFILE"
+
+run_session() {
+    if command -v dbus-run-session >/dev/null 2>&1; then
+        XDG_SESSION_TYPE=wayland nohup dbus-run-session "$@" >/mnt/wayland/desktop.log 2>&1 &
+    else
+        XDG_SESSION_TYPE=wayland nohup "$@" >/mnt/wayland/desktop.log 2>&1 &
+    fi
+    echo $! >"$PIDFILE"
+}
+
+if command -v startplasma-wayland >/dev/null 2>&1; then run_session startplasma-wayland; exit 0; fi
+if command -v gnome-session >/dev/null 2>&1; then run_session gnome-session --session=gnome; exit 0; fi
+if command -v sway >/dev/null 2>&1; then run_session sway; exit 0; fi
+if command -v labwc >/dev/null 2>&1; then run_session labwc; exit 0; fi
+if command -v wayfire >/dev/null 2>&1; then run_session wayfire; exit 0; fi
+
+if command -v weston >/dev/null 2>&1; then
+    mkdir -p /root/.config
+    if [ ! -f /root/.config/weston.ini ]; then
+        {
+            echo "[core]"
+            echo "renderer=pixman"
+            if command -v Xwayland >/dev/null 2>&1; then
+                echo "xwayland=true"
+            fi
+        } >/root/.config/weston.ini
+    fi
+
+    RENDERER_FLAG=""
+    if ! grep -qs "^[[:space:]]*renderer=" /root/.config/weston.ini 2>/dev/null; then
+        if [ "$FORCE_PIXMAN" = "true" ] || [ "$GFXSTREAM" != "true" ]; then
+            RENDERER_FLAG="--use-pixman"
+        fi
+    fi
+
+    # Launch true borderless fullscreen first (supported by patched wayland_android_bridge)
+    nohup weston $RENDERER_FLAG --fullscreen --socket=wayland-1 >/mnt/wayland/desktop.log 2>&1 &
+    WPID=$!
+    echo "$WPID" >"$PIDFILE"
+
+    # Wait briefly; if an unpatched .so caused "Invalid width 0", fall back to explicit size
+    sleep 1
+    if ! kill -0 "$WPID" 2>/dev/null && grep -qs 'Invalid width "0"' /mnt/wayland/desktop.log 2>/dev/null; then
+        nohup weston $RENDERER_FLAG --width="$DISPLAY_WIDTH" --height="$DISPLAY_HEIGHT" --socket=wayland-1 >/mnt/wayland/desktop.log 2>&1 &
+        echo $! >"$PIDFILE"
+    fi
+
+    for xde in startxfce4 startlxqt mate-session cinnamon-session; do
+        if command -v "$xde" >/dev/null 2>&1 && command -v Xwayland >/dev/null 2>&1; then
+            (
+                sleep 2
+                WAYLAND_DISPLAY=wayland-1 DISPLAY=:0 nohup "$xde" >>/mnt/wayland/desktop.log 2>&1 &
+            ) &
+            break
+        fi
+    done
+    exit 0
+fi
+
+echo "weston-not-installed: run apt-get install -y weston" >/mnt/wayland/desktop.log
+exit 1

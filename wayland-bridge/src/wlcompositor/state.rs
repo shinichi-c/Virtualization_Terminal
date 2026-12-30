@@ -20,6 +20,7 @@ use smithay::wayland::compositor::{
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 // use smithay::wayland::shm::{ShmState, with_buffer_contents, get_shm_buffer_pool};
+use smithay::backend::allocator::{Buffer as AllocatorBuffer, Format as DrmFormat, Fourcc, Modifier};
 use smithay::backend::renderer::{BufferType, buffer_type};
 use smithay::desktop::{
     PopupKind, PopupManager, find_popup_root_surface, get_popup_toplevel_coords,
@@ -41,6 +42,7 @@ use smithay::wayland::shell::xdg::{
     PopupSurface, SurfaceCachedState, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE, XdgPopupSurfaceData,
     XdgShellState, decoration::XdgDecorationState,
 };
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState, get_dmabuf};
 use smithay::wayland::shm::{ShmState, with_buffer_contents};
 
 use smithay::wayland::socket::ListeningSocketSource;
@@ -49,6 +51,7 @@ use log::{info, trace};
 use std::cell::RefCell;
 use std::env::set_var;
 use std::ffi::OsString;
+use std::os::fd::AsRawFd;
 use std::process::id;
 use std::sync::Arc;
 use std::time::Instant;
@@ -58,8 +61,8 @@ use smithay::delegate_compositor;
 
 use crate::messages::{
     HostBufferReference, HostSurfaceId, WlBufferTransform, WlCompositorToHostMessage,
-    WlHostBufferInfo, WlHostCommitInfo, WlHostSurfaceType, WlHostToCompositorMessage,
-    WlSurfaceRole,
+    WlHostBufferInfo, WlHostCommitInfo, WlHostDmabufInfo, WlHostDmabufPlane, WlHostSurfaceType,
+    WlHostToCompositorMessage, WlSurfaceRole,
 };
 use crate::pixel_blob::ShmPixelBlob;
 
@@ -92,6 +95,8 @@ pub struct Compositor {
     pub _main_output_global: GlobalId,
     pub _output_manager: OutputManagerState,
     pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub _dmabuf_global: DmabufGlobal,
     pub seat_state: SeatState<Compositor>,
     pub main_seat: Seat<Self>,
     pub popup_manager: PopupManager,
@@ -141,6 +146,22 @@ impl Compositor {
         // only support the required XRGB8888/ARGB8888.
         let shm_state = ShmState::new::<Self>(&display_hnd, vec![]);
 
+        let mut dmabuf_state = DmabufState::new();
+        let dmabuf_formats = [
+            Fourcc::Argb8888,
+            Fourcc::Xrgb8888,
+            Fourcc::Abgr8888,
+            Fourcc::Xbgr8888,
+        ]
+        .into_iter()
+        .flat_map(|code| {
+            [
+                DrmFormat { code, modifier: Modifier::Linear },
+                DrmFormat { code, modifier: Modifier::Invalid },
+            ]
+        });
+        let dmabuf_global = dmabuf_state.create_global::<Self>(&display_hnd, dmabuf_formats);
+
         let mut seat_state = SeatState::new();
 
         /* This seat can be dynamic (we can have the delegate indicate what type of input it
@@ -166,7 +187,7 @@ impl Compositor {
         output.set_preferred(mode);
 
         // 190 DPI is the threshold boundary for 1x vs 2x integer scaling
-        let scale = if dpi >= 190 { 2 } else { 1 };
+        let scale = 1; // match DisplayResolution scale directly (no double-scaling)
 
         output.change_current_state(
             Some(mode),
@@ -411,6 +432,8 @@ impl Compositor {
             xdg_state,
             _decoration_state: decoration_state,
             shm_state,
+            dmabuf_state,
+            _dmabuf_global: dmabuf_global,
             seat_state,
             main_seat,
             _socket_name: socket_name,
@@ -589,6 +612,52 @@ impl Compositor {
                         offset: 0,
                         stride: buffer_info.3,
                         format: buffer_info.4 as u32,
+                        dmabuf: None,
+                    }
+                }
+                BufferType::Dma => {
+                    if let Ok(dmabuf) = get_dmabuf(buffer) {
+                        let planes: Vec<WlHostDmabufPlane> = dmabuf
+                            .handles()
+                            .zip(dmabuf.offsets())
+                            .zip(dmabuf.strides())
+                            .map(|((fd, offset), stride)| WlHostDmabufPlane {
+                                fd: fd.as_raw_fd(),
+                                offset,
+                                stride,
+                            })
+                            .collect();
+                        let primary_fd = planes.first().map(|p| p.fd).unwrap_or(-1);
+                        let primary_stride = planes.first().map(|p| p.stride as i32).unwrap_or(0);
+                        let primary_offset = planes.first().map(|p| p.offset as i32).unwrap_or(0);
+                        let w = dmabuf.width() as i32;
+                        let h = dmabuf.height() as i32;
+                        let fmt = dmabuf.format();
+                        WlHostBufferInfo {
+                            buffer_fd: primary_fd,
+                            width: w,
+                            height: h,
+                            stride: primary_stride,
+                            offset: primary_offset,
+                            format: fmt.code as u32,
+                            dmabuf: Some(WlHostDmabufInfo {
+                                width: w,
+                                height: h,
+                                format: fmt.code as u32,
+                                modifier: u64::from(fmt.modifier),
+                                planes,
+                            }),
+                        }
+                    } else {
+                        WlHostBufferInfo {
+                            buffer_fd: -1,
+                            width: 1,
+                            height: 1,
+                            stride: 1,
+                            offset: 0,
+                            format: 0,
+                            dmabuf: None,
+                        }
                     }
                 }
                 _ => {
@@ -600,12 +669,21 @@ impl Compositor {
                         stride: 1,
                         offset: 0,
                         format: 0,
+                        dmabuf: None,
                     }
                 }
             }
         } else {
             // We can't use this buffer
-            WlHostBufferInfo { buffer_fd: -1, width: 1, height: 1, stride: 1, offset: 0, format: 0 }
+            WlHostBufferInfo {
+                buffer_fd: -1,
+                width: 1,
+                height: 1,
+                stride: 1,
+                offset: 0,
+                format: 0,
+                dmabuf: None,
+            }
         }
     }
 
@@ -627,16 +705,14 @@ impl Compositor {
                         if object_mapper
                             .delegate_buffer_id_exists(client_id.clone(), object_id.clone())
                         {
-                            // Perform an update of the buffer
-                            let blob = object_mapper
-                                .get_shm_blob_mut(client_id.clone(), object_id.clone())
-                                .unwrap();
-
-                            // Buffer definition is already here, this will also update the SHM blob
-                            // TODO: We should just update the buffer rather than doing all the
-                            // other stuff around the update.
-                            let _buffer_definition =
-                                Compositor::get_buffer_definition(buffer, blob);
+                            if matches!(buffer_type(buffer), Some(BufferType::Shm)) {
+                                // Perform an update of the SHM pixel blob
+                                let blob = object_mapper
+                                    .get_shm_blob_mut(client_id.clone(), object_id.clone())
+                                    .unwrap();
+                                let _buffer_definition =
+                                    Compositor::get_buffer_definition(buffer, blob);
+                            }
 
                             // We can use the buffer id as is
                             Some(HostBufferReference::Buffer(

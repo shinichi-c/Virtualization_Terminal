@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         MediaScannerConnection.scanFile(
             this,
-            arrayOf("/storage/emulated/${userId}/Download"),
+            arrayOf("/storage/emulated/${android.os.Process.myUid() / 100000}/Download"),
             null /* mimeTypes */,
             null, /* callback */
         )

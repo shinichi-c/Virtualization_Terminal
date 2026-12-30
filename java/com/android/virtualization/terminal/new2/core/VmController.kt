@@ -1,18 +1,3 @@
-/*
- * Copyright (C) 2025 The Android Open Source Project
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
 package com.android.virtualization.terminal.new2.core
 
 import android.annotation.SuppressLint
@@ -23,45 +8,45 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
-import android.os.StatFs
-import android.system.virtualizationcommon.IGuestAgent
-import android.system.virtualizationservice.DisplayConfig
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.system.virtualmachine.VirtualMachine
-import android.system.virtualmachine.VirtualMachineCallback
-import android.system.virtualmachine.VirtualMachineCustomImageConfig
-import android.system.virtualmachine.VirtualMachineException
-import android.system.virtualmachine.VirtualMachineManager
 import android.util.Log
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import com.android.system.virtualmachine.flags.Flags
-import com.android.virtualization.debian.aidl.IDebianService
 import com.android.virtualization.debian.aidl.RecentFileInfo
 import com.android.virtualization.debian.aidl.SearchFileInfo
 import com.android.virtualization.terminal.AndroidToVmBridge
 import com.android.virtualization.terminal.Application
-import com.android.virtualization.terminal.CertificateUtils
-import com.android.virtualization.terminal.ConfigJson
 import com.android.virtualization.terminal.Constants
-import com.android.virtualization.terminal.Constants.adjustTimeout
 import com.android.virtualization.terminal.GraphicsManager
-import com.android.virtualization.terminal.InstalledImage
-import com.android.virtualization.terminal.InstalledImage.Companion.roundUp
+import com.android.virtualization.terminal.ILxcRootService
 import com.android.virtualization.terminal.Logger
-import com.android.virtualization.terminal.R
+import com.android.virtualization.terminal.LxcConfigGenerator
+import com.android.virtualization.terminal.LxcRootClient
 import com.android.virtualization.terminal.SftpClient
 import com.android.virtualization.terminal.new2.ui.main.SettingsViewModel
 import com.android.virtualization.terminal.new2.util.LoggingMutableStateFlow
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.Collections
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
@@ -74,7 +59,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.shareIn
@@ -82,36 +66,24 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * VmController is the singleton orchestrator that handles VM lifecycle events.
- *
- * <p>Architectural note:
- * <ul>
- * <li>Single threaded event loop instead of locking/mutexes.
- * <li>Blocking IPC calls or disk I/O are offloaded to an IO dispatcher to prevent blocking the
- *   control thread.
- * <li>Re-verify instance pointers after resuming from an offloaded IO coroutine.
- * </ul>
- */
 @SuppressLint("StaticFieldLeak")
 object VmController {
     private const val TAG = Constants.TAG
+    private const val ACTION_USB_PERMISSION = "com.android.virtualization.terminal.USB_PERMISSION"
 
     private lateinit var context: Context
     private val vmExecutor = Executors.newSingleThreadExecutor()
     private val vmDispatcher = vmExecutor.asCoroutineDispatcher()
-    // Internal visibility allows VmCallback listener to queue callback events onto this dispatcher.
+    private val logExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     internal val repositoryScope = CoroutineScope(SupervisorJob() + vmDispatcher)
-    // TODO(b/522513314): Rewrite persistent singleton states (_vmState, virtualMachine)
-    // into multi-instance aware session maps keyed by Window Task ID to prevent state pollution
-    // and image storage file lock deadlocks across multi-window executions.
+
     private val _vmState = LoggingMutableStateFlow<VmState>(MutableStateFlow(VmState.Ready), TAG)
     val vmState: StateFlow<VmState> = _vmState.asStateFlow()
 
     private val _sharedFolders = MutableStateFlow<List<String>>(emptyList())
     val sharedFolders: StateFlow<List<String>> = _sharedFolders.asStateFlow()
 
-    class OomException : RuntimeException("VM died due to OOM")
+    class OomException : RuntimeException("Container died due to OOM")
 
     private val _sessionDiscarded = MutableSharedFlow<String>()
     val sessionDiscarded: SharedFlow<String> = _sessionDiscarded.asSharedFlow()
@@ -123,24 +95,14 @@ object VmController {
     @OptIn(ExperimentalCoroutinesApi::class)
     val ports: StateFlow<List<OpenPort>> =
         _guestAgentController
-            .flatMapLatest { controller ->
-                // If controller is null, emit a flow containing null
-                controller?.ports ?: flowOf(emptyList())
-            }
-            .stateIn(
-                scope = repositoryScope,
-                started = SharingStarted.WhileSubscribed(5000),
-                initialValue = emptyList(),
-            )
+            .flatMapLatest { controller -> controller?.ports ?: flowOf(emptyList()) }
+            .stateIn(scope = repositoryScope, started = SharingStarted.WhileSubscribed(5000), initialValue = emptyList())
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val sftpClient: StateFlow<SftpClient?> =
-        combine(_guestAgentController, _vmState) { controller, vmState -> controller to vmState }
-            .flatMapLatest { (controller, vmState) ->
-                if (
-                    controller == null ||
-                        (vmState !is VmState.Running && vmState !is VmState.Starting)
-                ) {
+        combine(_guestAgentController, _vmState) { controller, state -> controller to state }
+            .flatMapLatest { (controller, state) ->
+                if (controller == null || (state !is VmState.Running && state !is VmState.Starting)) {
                     flowOf(null)
                 } else {
                     controller.sftpClient
@@ -152,39 +114,51 @@ object VmController {
     val fileSystemEvents: SharedFlow<Set<String>> =
         _guestAgentController
             .flatMapLatest { controller -> controller?.fileSystemEvents ?: emptyFlow() }
-            .shareIn(
-                scope = repositoryScope,
-                started = SharingStarted.WhileSubscribed(5000),
-                replay = 0,
-            )
+            .shareIn(scope = repositoryScope, started = SharingStarted.WhileSubscribed(5000), replay = 0)
 
-    @Volatile
-    var virtualMachine: VirtualMachine? = null
+    @Volatile var virtualMachine: VirtualMachine? = null
         private set
+    @Volatile var lxcVm: LxcVmHandle? = null
+        private set
+    @Volatile private var displayScale = 1.0f
+    @Volatile private var surfaceWidth = 0f
+    @Volatile private var surfaceHeight = 0f
+    @Volatile private var virtualCursorX = 320f
+    @Volatile private var virtualCursorY = 320f
+    @Volatile private var syntheticMetaState = 0
+    private var tpDownX = 0f
+    private var tpDownY = 0f
+    private var tpLastX = 0f
+    private var tpLastY = 0f
+    private var tpDownTime = 0L
+    private var tpMoved = false
 
+    private var ttydBridge: AndroidToVmBridge? = null
+    private var debianServiceBinder: LxcDebianServiceBinder? = null
+    @Volatile private var kumquatProcess: Process? = null
     private lateinit var usbDenylist: UsbDenylist
     private val attachedUsbDevices = Collections.synchronizedSet(mutableSetOf<UsbDevice>())
-
-    // Active reference to the network discovery countdown coroutine.
-    // Explicitly cancelled on clean VM teardown or successful boot to prevent trailing timeout
-    // errors.
-    private var discoveryTimeoutJob: Job? = null
+    private val usbReceiverLock = Any()
+    private var usbHotplugReceiver: BroadcastReceiver? = null
     private var usbPreferenceJob: Job? = null
 
     private val sharedPreferenceChangeListener =
         SharedPreferences.OnSharedPreferenceChangeListener { sharedPreferences, key ->
-            if (key == SettingsViewModel.KEY_USB_PASSTHROUGH) {
-                val enabled =
-                    sharedPreferences.getBoolean(SettingsViewModel.KEY_USB_PASSTHROUGH, false)
-                onUsbPassthroughPreferenceChanged(enabled)
+            when (key) {
+                SettingsViewModel.KEY_USB_PASSTHROUGH -> {
+                    onUsbPassthroughPreferenceChanged(sharedPreferences.getBoolean(key, false))
+                }
+                SettingsViewModel.KEY_WAYLAND_BRIDGE -> {
+                    Application.useEmbeddedDisplay = !sharedPreferences.getBoolean(key, false)
+                }
             }
         }
 
     fun initialize(context: Context) {
         this.context = context.applicationContext
         this.usbDenylist = UsbDenylist(this.context)
-        val key = CertificateUtils.createOrGetKey()
-        CertificateUtils.writeCertificateToFile(this.context, key.certificate)
+        val prefs = this.context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
+        Application.useEmbeddedDisplay = !prefs.getBoolean(SettingsViewModel.KEY_WAYLAND_BRIDGE, false)
         loadSharedFolders()
     }
 
@@ -193,11 +167,7 @@ object VmController {
     }
 
     fun reset() {
-        if (
-            _vmState.value == VmState.Stopped ||
-                _vmState.value is VmState.Error ||
-                _vmState.value == VmState.Rebooting
-        ) {
+        if (_vmState.value == VmState.Stopped || _vmState.value is VmState.Error || _vmState.value == VmState.Rebooting) {
             _vmState.value = VmState.Ready
         }
     }
@@ -210,12 +180,8 @@ object VmController {
         repositoryScope.launch { _guestAgentController.value?.enableTransientAppPorts(comm, ports) }
     }
 
-    // Executes synchronously on the caller's thread because callers require an immediate Int
-    // return.
-    // Safe because underlying PortsStateManager is thread-safe on its own.
-    fun enablePersistedApp(comm: String): Int {
-        return _guestAgentController.value?.enablePersistedApp(comm) ?: 0
-    }
+    fun enablePersistedApp(comm: String): Int =
+        _guestAgentController.value?.enablePersistedApp(comm) ?: 0
 
     fun updateEnabledApp(comm: String, enabled: Boolean) {
         repositoryScope.launch { _guestAgentController.value?.updateEnabledApp(comm, enabled) }
@@ -225,49 +191,32 @@ object VmController {
         get() = GraphicsManager.getInstance(context).accelerationType
 
     val isGraphicsAccelerationSupported: Boolean
-        get() = GraphicsManager.getInstance(context).isGfxstreamSupported
+        get() = true
 
-    fun isGfxstreamEnabled(): Boolean = GraphicsManager.getInstance(context).isGfxstreamEnabled()
+    fun isGfxstreamEnabled(): Boolean =
+        GraphicsManager.getInstance(context).accelerationType == GraphicsManager.AccelerationType.Gfxstream
 
     fun setGraphicsAccelerationType(type: GraphicsManager.AccelerationType) {
         GraphicsManager.getInstance(context).accelerationType = type
     }
 
     fun shutdownVm() {
-        repositoryScope.launch { _guestAgentController.value?.shutdownVm() }
+        repositoryScope.launch { _guestAgentController.value?.shutdownVm() ?: stop() }
     }
 
-    suspend fun querySearchFiles(
-        rootPath: String,
-        query: String,
-        limit: Int,
-    ): List<SearchFileInfo>? {
-        return _guestAgentController.value?.querySearchFiles(rootPath, query, limit)
-    }
+    suspend fun querySearchFiles(rootPath: String, query: String, limit: Int): List<SearchFileInfo>? =
+        _guestAgentController.value?.querySearchFiles(rootPath, query, limit)
 
     fun getSftpClient(): SftpClient? {
         val state = _vmState.value
-        if (state !is VmState.Running && state !is VmState.Starting) {
-            return null
-        }
+        if (state !is VmState.Running && state !is VmState.Starting) return null
         return sftpClient.value
     }
 
-    suspend fun queryRecentFiles(rootPath: String, limit: Int): List<RecentFileInfo>? {
-        return _guestAgentController.value?.queryRecentFiles(rootPath, limit)
-    }
+    suspend fun queryRecentFiles(rootPath: String, limit: Int): List<RecentFileInfo>? =
+        _guestAgentController.value?.queryRecentFiles(rootPath, limit)
 
-    fun setMemoryBalloonPercent(percent: Int) {
-        repositoryScope.launch {
-            val vm = virtualMachine ?: return@launch
-            try {
-                Log.d(TAG, "Setting memory balloon to $percent%")
-                withContext(Dispatchers.IO) { vm.setMemoryBalloonByPercent(percent) }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to set memory balloon to $percent%", e)
-            }
-        }
-    }
+    fun setMemoryBalloonPercent(percent: Int) {}
 
     fun pullClipboardFromGuest() {
         repositoryScope.launch { _guestAgentController.value?.pullClipboardFromGuest() }
@@ -281,563 +230,801 @@ object VmController {
         repositoryScope.launch { _sessionDiscarded.emit(sessionId) }
     }
 
-    // It should add and then remove a display to reflect the change.
-    fun resizeDisplay(width: Int, height: Int, dpi: Int, refreshRate: Int) {
-        repositoryScope.launch {
-            val vm = virtualMachine ?: return@launch
-            try {
-                val displays = vm.getDisplays()
-                if (displays.isNotEmpty()) {
-                    val oldDisplay = displays[0]
-                    if (
-                        oldDisplay.config.width == width &&
-                            oldDisplay.config.height == height &&
-                            oldDisplay.config.refreshRate == refreshRate
-                    ) {
-                        return@launch
-                    }
-                }
-                val config = DisplayConfig()
-                config.width = width
-                config.height = height
-                config.horizontalDpi = dpi
-                config.verticalDpi = dpi
-                config.refreshRate = refreshRate
-                vm.addDisplay(config)
-                if (displays.isNotEmpty()) {
-                    val oldDisplay = displays[0]
-                    vm.removeDisplay(oldDisplay.id)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to resize display", e)
-            }
+    fun updateSurfaceDimensions(width: Float, height: Float) {
+        if (width > 0f && height > 0f) {
+            surfaceWidth = width
+            surfaceHeight = height
         }
     }
 
-    private fun onBridgeError(vm: VirtualMachine, message: String) {
-        repositoryScope.launch {
-            if (vm == virtualMachine) {
-                handleVmError(vm, message)
+    fun resizeDisplay(width: Int, height: Int, dpi: Int, refreshRate: Int) {
+        if (width <= 0 || height <= 0) return
+        updateSurfaceDimensions(width.toFloat(), height.toFloat())
+        val app = Application.appObject
+        if (Application.waylandBridgeAvailable && Application.embeddedActivityId != -1L) {
+            app.onEmbeddedSurfaceChanged(0, width, height)
+        }
+    }
+
+    private fun buildLxcVmHandle(): LxcVmHandle {
+        val backend = object : LxcVmHandle.Backend {
+            override fun isRunning(): Boolean = _vmState.value is VmState.Running
+
+            override fun stop() {
+                val root = LxcRootClient.getService(context, 10)
+                root.stopContainer(
+                    LxcConfigGenerator.CONTAINER_NAME,
+                    LxcConfigGenerator.lxcBaseDir(context).absolutePath,
+                    context.applicationInfo.nativeLibraryDir,
+                    true,
+                )
+            }
+
+            override fun connectVsock(port: Long): ParcelFileDescriptor {
+                val agentSock = LxcConfigGenerator.agentSocketFile(context).absolutePath
+                val ls = LocalSocket(LocalSocket.SOCKET_STREAM)
+                ls.connect(LocalSocketAddress(agentSock, LocalSocketAddress.Namespace.FILESYSTEM))
+                return try {
+                    ParcelFileDescriptor.dup(ls.fileDescriptor)
+                } finally {
+                    try { ls.close() } catch (_: Exception) {}
+                }
+            }
+
+            override fun getConsoleOutput(): InputStream {
+                val f = LxcConfigGenerator.consoleLogFile(context)
+                return if (f.exists()) FileInputStream(f) else ByteArrayInputStream(ByteArray(0))
+            }
+
+            override fun getConsoleInput(): OutputStream? = null
+
+            override fun getLogOutput(): InputStream {
+                val f = LxcConfigGenerator.logFile(context)
+                return if (f.exists()) FileInputStream(f) else ByteArrayInputStream(ByteArray(0))
+            }
+
+            override fun shareDirectory(hostPath: String) {
+                val root = LxcRootClient.getService(context, 10)
+                val folderName = File(hostPath).name.ifEmpty { "shared" }
+                val target = File(LxcConfigGenerator.sharedHostDir(context), folderName).absolutePath
+                val code = root.bindMount(hostPath, target)
+                if (code != 0) throw IOException("bindMount failed ($code): $hostPath -> $target")
+            }
+
+            override fun unshareDirectory(hostPath: String) {
+                val root = LxcRootClient.getService(context, 10)
+                val folderName = File(hostPath).name.ifEmpty { "shared" }
+                val target = File(LxcConfigGenerator.sharedHostDir(context), folderName).absolutePath
+                root.unmountPath(target)
+            }
+
+            override fun attachUsbDevice(connection: UsbDeviceConnection, device: UsbDevice) {
+                val root = LxcRootClient.getService(context, 10)
+                val code = root.attachUsbNode(
+                    LxcConfigGenerator.CONTAINER_NAME,
+                    LxcConfigGenerator.lxcBaseDir(context).absolutePath,
+                    context.applicationInfo.nativeLibraryDir,
+                    LxcConfigGenerator.rootfsDir(context).absolutePath,
+                    device.deviceName,
+                )
+                if (code != 0) throw IOException("attachUsbNode failed ($code) for ${device.deviceName}")
+            }
+
+            override fun detachUsbDevice(device: UsbDevice) {
+                val root = LxcRootClient.getService(context, 10)
+                root.detachUsbNode(
+                    LxcConfigGenerator.CONTAINER_NAME,
+                    LxcConfigGenerator.lxcBaseDir(context).absolutePath,
+                    LxcConfigGenerator.rootfsDir(context).absolutePath,
+                    device.deviceName,
+                )
+            }
+
+            override fun sendMultiTouchEvent(event: MotionEvent): Boolean {
+                val id = Application.embeddedActivityId
+                if (id == -1L || !Application.waylandBridgeAvailable) return false
+                virtualCursorX = event.x
+                virtualCursorY = event.y
+                Application.appObject.motionEventHandler(id, event)
+                return true
+            }
+
+            private fun currentMaxBounds(): Pair<Float, Float> {
+                val w = if (surfaceWidth > 0f) surfaceWidth else context.resources.displayMetrics.widthPixels * displayScale
+                val h = if (surfaceHeight > 0f) surfaceHeight else context.resources.displayMetrics.heightPixels * displayScale
+                return w.coerceAtLeast(1f) to h.coerceAtLeast(1f)
+            }
+
+            override fun sendTrackpadEvent(event: MotionEvent): Boolean {
+                val id = Application.embeddedActivityId
+                if (id == -1L || !Application.waylandBridgeAvailable) return false
+                val (maxW, maxH) = currentMaxBounds()
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        tpDownX = event.x; tpDownY = event.y
+                        tpLastX = event.x; tpLastY = event.y
+                        tpDownTime = event.eventTime
+                        tpMoved = false
+                        dispatchMousePoint(id, MotionEvent.ACTION_HOVER_MOVE, virtualCursorX, virtualCursorY, 0, event.eventTime)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.x - tpLastX) * 1.5f
+                        val dy = (event.y - tpLastY) * 1.5f
+                        tpLastX = event.x; tpLastY = event.y
+                        if (kotlin.math.hypot((event.x - tpDownX).toDouble(), (event.y - tpDownY).toDouble()) > 10.0) {
+                            tpMoved = true
+                        }
+                        virtualCursorX = (virtualCursorX + dx).coerceIn(0f, maxW)
+                        virtualCursorY = (virtualCursorY + dy).coerceIn(0f, maxH)
+                        dispatchMousePoint(id, MotionEvent.ACTION_HOVER_MOVE, virtualCursorX, virtualCursorY, 0, event.eventTime)
+                    }
+                    MotionEvent.ACTION_SCROLL -> {
+                        dispatchMousePoint(
+                            id,
+                            MotionEvent.ACTION_SCROLL,
+                            virtualCursorX,
+                            virtualCursorY,
+                            event.buttonState,
+                            event.eventTime,
+                            event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                            event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+                        )
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!tpMoved && (event.eventTime - tpDownTime) < 350L) {
+                            val t = event.eventTime
+                            dispatchMousePoint(id, MotionEvent.ACTION_DOWN, virtualCursorX, virtualCursorY, MotionEvent.BUTTON_PRIMARY, t)
+                            dispatchMousePoint(id, MotionEvent.ACTION_UP, virtualCursorX, virtualCursorY, 0, t + 10L)
+                        }
+                    }
+                }
+                return true
+            }
+
+            override fun sendMouseEvent(event: MotionEvent): Boolean {
+                val id = Application.embeddedActivityId
+                if (id == -1L || !Application.waylandBridgeAvailable) return false
+                if (event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
+                    val (maxW, maxH) = currentMaxBounds()
+                    if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+                        dispatchMousePoint(
+                            id,
+                            MotionEvent.ACTION_SCROLL,
+                            virtualCursorX,
+                            virtualCursorY,
+                            event.buttonState,
+                            event.eventTime,
+                            event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                            event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+                        )
+                    } else {
+                        virtualCursorX = (virtualCursorX + event.x).coerceIn(0f, maxW)
+                        virtualCursorY = (virtualCursorY + event.y).coerceIn(0f, maxH)
+                        dispatchMousePoint(id, event.actionMasked, virtualCursorX, virtualCursorY, event.buttonState, event.eventTime)
+                    }
+                } else {
+                    val scaled = MotionEvent.obtain(event)
+                    try {
+                        val m = android.graphics.Matrix()
+                        m.setScale(displayScale, displayScale)
+                        scaled.transform(m)
+                        virtualCursorX = scaled.x
+                        virtualCursorY = scaled.y
+                        Application.appObject.motionEventHandler(id, scaled)
+                    } finally {
+                        scaled.recycle()
+                    }
+                }
+                return true
+            }
+
+            override fun sendKeyEvent(scanCode: Short, down: Boolean): Boolean {
+                val id = Application.embeddedActivityId
+                if (id == -1L || !Application.waylandBridgeAvailable) return false
+                val keyCode = evdevToAndroidKeyCode(scanCode) ?: return false
+                updateSyntheticMeta(keyCode, down)
+                val now = SystemClock.uptimeMillis()
+                val action = if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                val ev = KeyEvent(now, now, action, keyCode, 0, syntheticMetaState, 0, 0, 0, InputDevice.SOURCE_KEYBOARD)
+                Application.appObject.keyEventHandler(id, ev)
+                return true
+            }
+
+            override fun sendRawKeyEvent(event: KeyEvent): Boolean {
+                val id = Application.embeddedActivityId
+                if (id == -1L || !Application.waylandBridgeAvailable) return false
+                val meta = syntheticMetaState
+                val patched = if (meta != 0 && event.keyCode != KeyEvent.KEYCODE_UNKNOWN) {
+                    KeyEvent(
+                        event.downTime,
+                        event.eventTime,
+                        event.action,
+                        event.keyCode,
+                        event.repeatCount,
+                        event.metaState or meta,
+                        event.deviceId,
+                        event.scanCode,
+                        event.flags,
+                        event.source,
+                    )
+                } else {
+                    event
+                }
+                Application.appObject.keyEventHandler(id, patched)
+                return true
+            }
+
+            override fun sendTabletModeEvent(tabletMode: Boolean) {}
+
+            override fun setDisplayResolutionScale(scale: Float) {
+                displayScale = scale.coerceIn(0.1f, 2.0f)
             }
         }
+
+        return LxcVmHandle(LxcConfigGenerator.CONTAINER_NAME, 3, backend)
+    }
+
+    private fun resolveVulkanIcd(
+        root: ILxcRootService,
+        rootfsDir: String,
+        useGpu: Boolean,
+        kumquatReady: Boolean,
+    ): String {
+        val gfxstreamIcd = LxcConfigGenerator.GFXSTREAM_ICD_PATH
+        val gpuIcd = "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+        val lvpIcd = "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json"
+        if (useGpu && kumquatReady && root.fileExists("$rootfsDir$gfxstreamIcd")) {
+            return gfxstreamIcd
+        }
+        if (useGpu && root.fileExists("/dev/kgsl-3d0") && root.fileExists("$rootfsDir$gpuIcd")) {
+            return gpuIcd
+        }
+        return lvpIcd
+    }
+
+    private fun installGfxstreamIcdIfAvailable(root: ILxcRootService, rootfsDir: String): Boolean {
+        val libDst = "$rootfsDir/usr/local/lib/aarch64-linux-gnu/libvulkan_gfxstream.so"
+        val icdDst = "$rootfsDir${LxcConfigGenerator.GFXSTREAM_ICD_PATH}"
+        return try {
+            val tmpSo = File(context.cacheDir, "libvulkan_gfxstream.so")
+            context.assets.open("libvulkan_gfxstream.so").use { input ->
+                tmpSo.outputStream().use { output -> input.copyTo(output) }
+            }
+            val tmpJson = File(context.cacheDir, "gfxstream_vk_icd.aarch64.json")
+            context.assets.open("gfxstream_vk_icd.aarch64.json").use { input ->
+                tmpJson.outputStream().use { output -> input.copyTo(output) }
+            }
+            val code = root.execShell(
+                "mkdir -p '$rootfsDir/usr/local/lib/aarch64-linux-gnu' '$rootfsDir/usr/share/vulkan/icd.d' && " +
+                    "cp '${tmpSo.absolutePath}' '$libDst' && chmod 755 '$libDst' && " +
+                    "cp '${tmpJson.absolutePath}' '$icdDst' && chmod 644 '$icdDst'"
+            )
+            tmpSo.delete()
+            tmpJson.delete()
+            if (code == 0) {
+                Log.i(TAG, "Auto-installed bundled gfxstream Vulkan ICD")
+            }
+            code == 0
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not auto-install gfxstream ICD: ${e.message}")
+            root.fileExists(libDst) && root.fileExists(icdDst)
+        }
+    }
+
+    private fun startKumquatServer(root: ILxcRootService, wlDir: String, libDir: String): Boolean {
+        val kumquatBin = File(libDir, "libkumquat.so").absolutePath
+        if (!File(kumquatBin).exists()) {
+            Log.w(TAG, "libkumquat.so not found in $libDir; skipping gfxstream host server")
+            return false
+        }
+        val sockFile = LxcConfigGenerator.kumquatSocketFile(context)
+        val sockPath = sockFile.absolutePath
+        val logFile = File(wlDir, "kumquat.log")
+
+        stopKumquatServer()
+        root.execArgs(arrayOf("rm", "-f", sockPath))
+
+        return try {
+            val pb = ProcessBuilder(
+                kumquatBin,
+                "--capset-names=gfxstream-vulkan",
+                "--gpu-socket-path=$sockPath",
+                "--renderer-features=ExternalBlob:enabled",
+            ).redirectErrorStream(true)
+                .redirectOutput(logFile)
+            pb.environment()["LD_LIBRARY_PATH"] = libDir
+            val proc = pb.start()
+            kumquatProcess = proc
+
+            var ready = false
+            for (attempt in 1..30) {
+                if (!proc.isAlive) {
+                    val err = try { logFile.readText().take(400) } catch (_: Exception) { "" }
+                    Log.e(TAG, "kumquat exited early (code=${proc.exitValue()}): $err")
+                    break
+                }
+                if (sockFile.exists()) {
+                    ready = true
+                    break
+                }
+                Thread.sleep(100)
+            }
+            if (ready) {
+                root.execArgs(arrayOf("chmod", "0666", sockPath))
+                Log.i(TAG, "kumquat gfxstream server ready at $sockPath")
+            } else {
+                stopKumquatServer()
+            }
+            ready
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start kumquat gfxstream server", e)
+            stopKumquatServer()
+            false
+        }
+    }
+
+    private fun stopKumquatServer() {
+        val proc = kumquatProcess
+        kumquatProcess = null
+        if (proc != null) {
+            try {
+                proc.destroy()
+                if (proc.isAlive) proc.destroyForcibly()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error stopping kumquat process", e)
+            }
+        }
+        try {
+            LxcConfigGenerator.kumquatSocketFile(context).delete()
+        } catch (_: Exception) {}
+    }
+
+    private fun installNoMemfdIfAvailable(root: ILxcRootService, rootfsDir: String): Boolean {
+        val dst = "$rootfsDir/usr/local/lib/libnomemfd.so"
+        return try {
+            val tmpSo = File(context.cacheDir, "libnomemfd.so")
+            context.assets.open("libnomemfd.so").use { input ->
+                tmpSo.outputStream().use { output -> input.copyTo(output) }
+            }
+            val code = root.execShell(
+                "mkdir -p '$rootfsDir/usr/local/lib' && cp '${tmpSo.absolutePath}' '$dst' && chmod 755 '$dst'"
+            )
+            tmpSo.delete()
+            code == 0
+        } catch (_: Exception) {
+            root.fileExists(dst)
+        }
+    }
+
+    private fun installTtydIfNeeded(root: ILxcRootService, rootfsDir: String) {
+        try {
+            val dst = "$rootfsDir/usr/local/bin/ttyd"
+            if (!root.fileExists(dst)) {
+                val tmp = File(context.cacheDir, "ttyd")
+                context.assets.open("ttyd").use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                root.mkdirs("$rootfsDir/usr/local/bin", "0755")
+                val rc = root.execArgs(arrayOf("cp", tmp.absolutePath, dst))
+                if (rc == 0) {
+                    root.execArgs(arrayOf("chmod", "0755", dst))
+                    Log.i(TAG, "Auto-installed bundled ttyd to $dst")
+                }
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not auto-install ttyd: ${e.message}")
+        }
+    }
+
+    private fun installGuestAgentAndShims(root: ILxcRootService, rootfsDir: String) {
+        val agentPath = "$rootfsDir/usr/local/bin/terminal-guest-agent"
+        val xdgOpenPath = "$rootfsDir/usr/local/bin/xdg-open"
+        root.mkdirs("$rootfsDir/usr/local/bin", "0755")
+        root.writeTextFile(agentPath, LxcConfigGenerator.buildGuestAgentPy())
+        root.execArgs(arrayOf("chmod", "0755", agentPath))
+        root.writeTextFile(xdgOpenPath, LxcConfigGenerator.buildXdgOpenShimPy())
+        root.execArgs(arrayOf("chmod", "0755", xdgOpenPath))
+        root.mkdirs("$rootfsDir/home/droid", "0755")
+        root.mkdirs("$rootfsDir/mnt/shared", "0755")
+        val westonStartPath = "$rootfsDir/usr/local/bin/weston_start"
+        root.writeTextFile(westonStartPath, context.assets.open("weston_start").bufferedReader().use { it.readText() })
+        root.execArgs(arrayOf("chmod", "0755", westonStartPath))
+        val gm = GraphicsManager.getInstance(context)
+        val waylandBridge = !Application.useEmbeddedDisplay
+        root.mkdirs("$rootfsDir/etc/ferrochrome", "0755")
+        root.writeTextFile(
+            "$rootfsDir/etc/ferrochrome/display.conf",
+            LxcConfigGenerator.buildDisplayConfig(
+                waylandBridge = waylandBridge,
+                gfxstreamEnabled = isGfxstreamEnabled(),
+                westonForcePixman = gm.isWestonForcePixman || !isGfxstreamEnabled(),
+            ),
+        )
+    }
+
+    private fun detectDesktopCommand(root: ILxcRootService, rootfsDir: String): Pair<String, String>? {
+        val candidates = listOf(
+            "startplasma-wayland" to "startplasma-wayland",
+            "gnome-session" to "gnome-session --session=gnome",
+            "sway" to "sway",
+            "labwc" to "labwc",
+            "wayfire" to "wayfire",
+            "weston" to "weston --use-pixman --fullscreen --socket=wayland-1",
+        )
+        for ((bin, cmd) in candidates) {
+            if (root.fileExists("$rootfsDir/usr/bin/$bin") || root.fileExists("$rootfsDir/usr/local/bin/$bin")) {
+                return bin to cmd
+            }
+        }
+        return null
     }
 
     fun start(customConfigPath: String? = null) {
         if (_vmState.value is VmState.Running || _vmState.value is VmState.Starting) return
+        context.startForegroundService(Intent(context, VmService::class.java))
 
-        val sharedPref =
-            context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
-        val consoleType =
-            sharedPref.getString(
-                SettingsViewModel.KEY_CONSOLE_TYPE,
-                SettingsViewModel.DEFAULT_CONSOLE_TYPE,
-            )
-
-        val intent = Intent(context, VmService::class.java)
-        context.startForegroundService(intent)
         repositoryScope.launch {
-            if (_vmState.value == VmState.Stopping) {
-                Log.d(TAG, "Waiting for previous VM to stop...")
-                _vmState.first { it == VmState.Stopped || it is VmState.Error }
-                Log.d(TAG, "Previous VM stopped. Proceeding with start.")
-            }
-            if (_vmState.value is VmState.Running || _vmState.value is VmState.Starting)
-                return@launch
-
+            if (_vmState.value is VmState.Running || _vmState.value is VmState.Starting) return@launch
             _vmState.value = VmState.Starting
-            // Clear any references to a previously running VM immediately when starting a
-            // new VM. This ensures we do not process older callbacks for this new run.
-            virtualMachine = null
             try {
-                val image = InstalledImage.getDefault(context)
-                val configPath =
-                    if (customConfigPath != null) java.nio.file.Paths.get(customConfigPath)
-                    else image.configPath
-                // TODO(b/519937376): Investigate VM hang during split-screen when hugepages is
-                // enabled.
-                // Force disable hugepages to prevent VM hang during split screen.
-                // 1. Symptom: Entering split-screen mode triggers 'khugepaged' thread inside
-                // guest kernel
-                //    to consume 100% CPU, freezing the VM and locking console access.
-                // 2. Reason for overriding in code: To support backward compatibility with
-                // already
-                //    deployed guest images that might still have hugepages enabled in their
-                // vm_config.json.
-                val json = ConfigJson.from(context, configPath).disableHugepages()
-                val effectiveUseVirtioConsole =
-                    json.use_virtio_console
-                        ?: (consoleType == SettingsViewModel.CONSOLE_TYPE_VIRTIO_CONSOLE)
-                _useVirtioConsole.value = effectiveUseVirtioConsole
-                val configBuilder = json.toConfigBuilder(context)
-                if (effectiveUseVirtioConsole) {
-                    configBuilder.setVmConsoleInputSupported(true)
-                }
-                // Read wayland bridge setting early to pass to ConfigJson
-                var waylandBridgeEnabled = false
-                if (Application.waylandBridgeAvailable) {
-                    waylandBridgeEnabled =
-                        sharedPref.getBoolean(SettingsViewModel.KEY_WAYLAND_BRIDGE, false)
+                val (vmInstance, bridgePort, bridgeSecret) = withContext(Dispatchers.IO) {
+                    val root = LxcRootClient.getService(context)
+                    val name = LxcConfigGenerator.CONTAINER_NAME
+                    val filesDir = context.filesDir
+                    val lxcPath = LxcConfigGenerator.lxcBaseDir(context).absolutePath
+                    val configPath = LxcConfigGenerator.configFile(context).absolutePath
+                    val logPath = LxcConfigGenerator.logFile(context).absolutePath
+                    val libDir = context.applicationInfo.nativeLibraryDir
+                    val runDir = File(filesDir, "run").absolutePath
+                    val wlDir = LxcConfigGenerator.waylandHostDir(context).absolutePath
+                    val sharedDir = LxcConfigGenerator.sharedHostDir(context).absolutePath
+                    val rootfsDir = LxcConfigGenerator.rootfsDir(context).absolutePath
+                    val agentSock = LxcConfigGenerator.agentSocketFile(context).absolutePath
+                    val ttydSock = LxcConfigGenerator.ttydSocketFile(context).absolutePath
+
+                    root.mkdirs(wlDir, "0777")
+                    root.mkdirs("$wlDir/xdg", "0700")
+                    root.mkdirs(sharedDir, "0755")
+                    root.mkdirs(runDir, "0700")
+                    root.writeTextFile(configPath, LxcConfigGenerator.buildConfig(context))
+                    installNoMemfdIfAvailable(root, rootfsDir)
+                    installTtydIfNeeded(root, rootfsDir)
+                    installGfxstreamIcdIfAvailable(root, rootfsDir)
+                    installGuestAgentAndShims(root, rootfsDir)
+
+                    val useGpu = isGfxstreamEnabled()
+                    val kumquatReady = if (useGpu) startKumquatServer(root, wlDir, libDir) else false
+                    val icd = resolveVulkanIcd(root, rootfsDir, useGpu, kumquatReady)
+                    val useKumquat = icd == LxcConfigGenerator.GFXSTREAM_ICD_PATH
+                    val guestEnv = LxcConfigGenerator.buildGuestEnv(
+                        useGpu = useGpu,
+                        icdPath = icd,
+                        useKumquat = useKumquat,
+                    )
+                    root.writeTextFile("$rootfsDir/etc/environment", guestEnv)
+                    root.writeTextFile("$rootfsDir/etc/environment.d/10-app-gui.conf", guestEnv)
+                    root.writeTextFile(
+                        "$rootfsDir/etc/profile.d/99-wayland.sh",
+                        guestEnv.lines().filter { it.isNotBlank() }.joinToString("\n") { "export $it" } + "\n",
+                    )
+
+                    root.execShell(
+                        "mkdir -p '$rootfsDir/etc/systemd/system' && " +
+                        "ln -sf /dev/null '$rootfsDir/etc/systemd/system/ttyd.service'"
+                    )
+
+                    root.execShell(
+                        "(mountpoint -q '$sharedDir' || mount --bind '$sharedDir' '$sharedDir') && " +
+                        "mount --make-rshared '$sharedDir' 2>/dev/null || true"
+                    )
+
+                    if (root.getState(name, lxcPath, libDir) != "RUNNING") {
+                        root.execArgs(arrayOf("rm", "-f", agentSock, ttydSock))
+                        val code = root.startContainer(name, lxcPath, configPath, logPath, libDir)
+                        Log.i(TAG, "lxc-start exit=$code")
+                        delay(1500)
+                        val newState = root.getState(name, lxcPath, libDir)
+                        if (newState != "RUNNING") {
+                            throw IllegalStateException("LXC failed to start (state=$newState). Check $logPath")
+                        }
+                    }
+
+                    val attachBin = File(libDir, "liblxc_attach.so").absolutePath
+                    val appUid = android.os.Process.myUid()
+
+                    val probeCmd =
+                        "LD_LIBRARY_PATH='$libDir' XDG_RUNTIME_DIR='$runDir' TMPDIR='$runDir' '$attachBin' -n '$name' -P '$lxcPath' -- /bin/true"
+                    if (root.execShell(probeCmd) != 0) {
+                        Log.w(TAG, "lxc-attach probe failed on $name; forcing restart")
+                        root.stopContainer(name, lxcPath, libDir, true)
+                        root.execArgs(arrayOf("rm", "-f", agentSock, ttydSock))
+                        delay(500)
+                        root.startContainer(name, lxcPath, configPath, logPath, libDir)
+                        delay(1500)
+                        val retryState = root.getState(name, lxcPath, libDir)
+                        if (retryState != "RUNNING") {
+                            throw IllegalStateException("LXC failed to restart (state=$retryState). Check $logPath")
+                        }
+                    }
+
+                    // Ensure python3 exists inside the running container
+                    val ensurePyCmd =
+                        "LD_LIBRARY_PATH='$libDir' XDG_RUNTIME_DIR='$runDir' TMPDIR='$runDir' '$attachBin' -n '$name' -P '$lxcPath' -- " +
+                        "env -u LD_LIBRARY_PATH PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root " +
+                        "/bin/sh -c 'command -v python3 >/dev/null 2>&1 || (apt-get update && apt-get install -y python3 curl wl-clipboard) >/mnt/wayland/pkg-init.log 2>&1 || true'"
+                    root.execShell(ensurePyCmd)
+
+                    // Start Python 3 guest agent daemon on /mnt/wayland/agent.sock
+                    val agentCmd =
+                        "LD_LIBRARY_PATH='$libDir' XDG_RUNTIME_DIR='$runDir' TMPDIR='$runDir' '$attachBin' -n '$name' -P '$lxcPath' -- " +
+                        "env -u LD_LIBRARY_PATH PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp " +
+                        "XKB_CONFIG_ROOT=/mnt/wayland/xkb XDG_RUNTIME_DIR=/mnt/wayland/xdg WAYLAND_DISPLAY=/mnt/wayland/wayland-0 " +
+                        "/bin/sh -c 'if ! pgrep -f /usr/local/bin/[t]erminal-guest-agent >/dev/null 2>&1; then " +
+                        "nohup /usr/bin/env python3 /usr/local/bin/terminal-guest-agent >/mnt/wayland/guest-agent.log 2>&1 & fi'"
+                    val agentRc = root.execShell(agentCmd)
+                    Log.i(TAG, "guest-agent attach exit=$agentRc")
+                    for (attempt in 1..20) {
+                        if (root.fileExists(agentSock)) break
+                        delay(200)
+                    }
+
+                    // Start ttyd bound to AF_UNIX socket (/mnt/wayland/ttyd.sock)
+                    val kumquatEnv = if (useKumquat) {
+                        "VIRTGPU_KUMQUAT=1 VIRTGPU_KUMQUAT_SOCKET_PATH=${LxcConfigGenerator.KUMQUAT_GUEST_SOCKET} MESA_LOADER_DRIVER_OVERRIDE=zink "
+                    } else {
+                        ""
+                    }
+                    val ttydCmd =
+                        "LD_LIBRARY_PATH='$libDir' XDG_RUNTIME_DIR='$runDir' TMPDIR='$runDir' '$attachBin' -n '$name' -P '$lxcPath' -- " +
+                        "env -u LD_LIBRARY_PATH PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp " +
+                        "XKB_CONFIG_ROOT=/mnt/wayland/xkb XDG_RUNTIME_DIR=/mnt/wayland/xdg WAYLAND_DISPLAY=/mnt/wayland/wayland-0 " +
+                        "${kumquatEnv}VK_ICD_FILENAMES=$icd BROWSER=/usr/local/bin/xdg-open " +
+                        "GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1 " +
+                        "/bin/sh -c 'chmod 777 /mnt/wayland 2>/dev/null || true; chmod 700 /mnt/wayland/xdg 2>/dev/null || true; " +
+                        "chmod 666 /mnt/wayland/wayland-0 2>/dev/null || true; " +
+                        "pkill -9 -x ttyd 2>/dev/null || true; rm -f /mnt/wayland/ttyd.sock /tmp/ttyd.log; " +
+                        "if command -v ttyd >/dev/null 2>&1; then " +
+                        "nohup ttyd -W -i /mnt/wayland/ttyd.sock -t fontSize=14 -t disableLeaveAlert=true -t disableResizeOverlay=true /bin/bash -l >/mnt/wayland/ttyd.log 2>&1 & " +
+                        "else " +
+                        "nohup /usr/local/bin/ttyd -W -i /mnt/wayland/ttyd.sock -t fontSize=14 -t disableLeaveAlert=true -t disableResizeOverlay=true /bin/bash -l >/mnt/wayland/ttyd.log 2>&1 & " +
+                        "fi'"
+                    root.execShell(ttydCmd)
+
+                    for (attempt in 1..25) {
+                        if (root.fileExists(ttydSock)) break
+                        delay(200)
+                    }
+                    if (!root.fileExists(ttydSock)) {
+                        val ttydErr = root.readTextFile("$wlDir/ttyd.log").take(400)
+                        Log.e(TAG, "ttyd.sock missing! ttyd.log=$ttydErr")
+                    } else {
+                        root.execArgs(arrayOf("chown", "$appUid:$appUid", ttydSock))
+                        root.execArgs(arrayOf("chmod", "0660", ttydSock))
+                    }
+
+                    val vm = buildLxcVmHandle()
+                    val bridge = AndroidToVmBridge(
+                        vmCid = vm.cid,
+                        errorCallback = { msg -> Log.e(TAG, "Bridge error: $msg") },
+                        unixSocketPath = ttydSock,
+                    )
+                    val port = bridge.start() ?: throw IOException("Failed to start AndroidToVmBridge")
+                    ttydBridge?.stop()
+                    ttydBridge = bridge
+
+                    Triple(vm, port, bridge.secretKey)
                 }
 
-                val customImageConfigBuilder =
-                    json.toCustomImageConfigBuilder(context, waylandBridgeEnabled)
+                lxcVm = vmInstance
+                Logger.setupLxc(context, vmInstance.name, { vmInstance.getLogOutput() }, logExecutor)
+
+                val agentSock = LxcConfigGenerator.agentSocketFile(context).absolutePath
+                debianServiceBinder?.close()
+                val debianBinder = LxcDebianServiceBinder(agentSock) { stopInBackground() }
+                debianServiceBinder = debianBinder
+                val guestAgentBinder = LxcGuestAgentBinder(debianBinder)
 
                 _guestAgentController.value?.stop()
-                _guestAgentController.value =
-                    GuestAgentController(context, image.isAidlGuestAgent(), repositoryScope)
+                val controller = GuestAgentController(context, aidlGuestAgent = true, scope = repositoryScope)
+                _guestAgentController.value = controller
+                controller.start(vmInstance, guestAgentBinder, debianBinder)
 
-                // Order of priority for setting VM memory size:
-                //  1. shared pref (set by user)
-                //  2: config setting (either vm_config.json or from custom path)
-                //     `json` object is read from the appropriate config path already
-                //  3: fallback calculation of min(1/2 host memory, 4gb)
-                val sharedPrefMemoryMiB = sharedPref.getInt(SettingsViewModel.KEY_MEMORY_MIB, 0)
-
-                val memoryMib =
-                    json.getMemoryMiB().let {
-                        if (sharedPrefMemoryMiB == 0) {
-                            if (it != 0) it
-                            else SettingsViewModel.calculateDefaultMemoryMiB(context)
-                        } else {
-                            sharedPrefMemoryMiB
-                        }
-                    }
-                // If there was no shared pref value, set it. This avoids redundant calculations on
-                // subsequent boots, and also propagates the value to e.g. UI
-                if (sharedPrefMemoryMiB == 0) {
-                    sharedPref.edit().putInt(SettingsViewModel.KEY_MEMORY_MIB, memoryMib).apply()
-                }
-                configBuilder.setMemoryBytes(memoryMib.toLong() * 1024 * 1024)
-
-                if (customConfigPath == null) {
-                    if (waylandBridgeEnabled) {
-                        customImageConfigBuilder.addParam("wayland_bridge=true")
-                    }
-                    if (Flags.vhostUserNetwork()) {
-                        val userspaceNetworkEnabled =
-                            sharedPref.getBoolean(SettingsViewModel.KEY_USERSPACE_NETWORK, false)
-                        if (userspaceNetworkEnabled) {
-                            customImageConfigBuilder.addParam("vhost_user_network=true")
-                        }
-                    }
-                    // Convert rootfs disk into a sparse file for storage ballooning.
-                    withContext(Dispatchers.IO) { truncateDiskIfNecessary(image) }
-
-                    if (_vmState.value != VmState.Starting) {
-                        Log.i(TAG, "VM start aborted before creation. State: ${_vmState.value}")
-                        return@launch
-                    }
-
-                    if (image.hasBackup()) {
-                        customImageConfigBuilder.addDisk(
-                            VirtualMachineCustomImageConfig.Disk.RWDisk(image.backupFile.toString())
-                        )
-                    }
-
-                    // Override config for Display
-                    setDisplayConfig(customImageConfigBuilder)
-                    setGpuConfig(context, customImageConfigBuilder, waylandBridgeEnabled)
-                    customImageConfigBuilder.setAudioConfig(
-                        VirtualMachineCustomImageConfig.AudioConfig.Builder()
-                            .setUseSpeaker(true)
-                            .setUseMicrophone(true)
-                            .build()
-                    )
-                } else {
-                    Log.i(TAG, "Custom config provided; skipping disk, and UI overrides.")
-                    // Ensure console logging is enabled even if not in JSON
-                    configBuilder.setVmOutputCaptured(true)
-                    val currentParams = json.params
-                    if (currentParams == null || !currentParams.contains("console=")) {
-                        customImageConfigBuilder.addParam("console=ttyS0")
-                        Log.i(TAG, "Injected console=ttyS0 for guest logging.")
-                    }
-                    if (currentParams == null || !currentParams.contains("earlycon")) {
-                        customImageConfigBuilder.addParam("earlycon")
-                        Log.i(TAG, "Injected earlycon for guest logging.")
-                    }
-                }
-                configBuilder.setCustomImageConfig(customImageConfigBuilder.build())
-
-                val config = configBuilder.build()
-                Log.d(TAG, "VM Config: $config")
-
-                val vmm = context.getSystemService(VirtualMachineManager::class.java)!!
-                val vmName = config.customImageConfig!!.name!!
-
-                // We must unconditionally delete the VM directory before calling create().
-                // vmm.get() can fail (throwing VirtualMachineException) if the VM directory
-                // exists but its contents are corrupted or incomplete (e.g., missing instance_id
-                // due to an interrupted creation in a previous run). If we only rely on get()
-                // to trigger deletion, these orphaned directories will be left behind, causing
-                // vmm.create() to fail with a "VirtualMachineException: virtual machine already
-                // exists".
-                // Thus, we stop it if running, ignore any get() errors, and always call delete().
-                val vm =
-                    withContext(Dispatchers.IO) {
-                        try {
-                            vmm.get(vmName)?.let {
-                                if (it.status != VirtualMachine.STATUS_STOPPED) {
-                                    Log.i(TAG, "Stopping existing VM: $vmName")
-                                    it.stop()
-                                }
-                            }
-                        } catch (e: VirtualMachineException) {
-                            /* ignore */
-                        }
-                        try {
-                            vmm.delete(vmName)
-                        } catch (e: VirtualMachineException) {
-                            /* ignore */
-                        }
-                        vmm.create(vmName, config)
-                    }
-
-                if (_vmState.value != VmState.Starting) {
-                    Log.i(TAG, "VM start aborted after creation. State: ${_vmState.value}")
-                    withContext(Dispatchers.IO) {
-                        try {
-                            vmm.delete(vmName)
-                        } catch (e: VirtualMachineException) {
-                            /* ignore */
-                        }
-                    }
-                    return@launch
-                }
-
-                virtualMachine = vm
-                Logger.setup(context, vm, Executors.newFixedThreadPool(2))
-
-                val callback = VmCallback(context, vmName)
-
-                vm.setCallback(vmExecutor, callback)
-                vm.run()
-                Log.i(TAG, "VM is running (CID: ${vm.cid})")
-                registerUsbPreferenceListener()
+                registerPreferenceListener()
                 if (isUsbPassthroughEnabled()) {
                     usbPreferenceJob?.cancel()
-                    usbPreferenceJob =
-                        repositoryScope.launch(Dispatchers.IO) {
-                            registerUsbHotplugReceiver(vm)
-                            attachAllUsbDevices(vm)
-                        }
-                }
-
-                if (canUseTtydOverVsock()) {
-                    Log.i(TAG, "Connect to ttyd using vsock")
-                    val bridge =
-                        AndroidToVmBridge(
-                            vmCid = virtualMachine!!.cid,
-                            errorCallback = { message -> onBridgeError(vm, message) },
-                        )
-                    val bridgePort = bridge.start()
-                    if (bridgePort == null) {
-                        Log.e(TAG, "Failed to start bridge")
-                        _vmState.value = VmState.Error("Failed to start bridge")
-                    } else {
-                        Log.i(TAG, "vsock bridge started on localhost:$bridgePort")
-                        updateVmStateToRunning(
-                            VmState.Running(
-                                TerminalAddress("localhost", bridgePort, bridge.secretKey)
-                            )
-                        )
+                    usbPreferenceJob = repositoryScope.launch(Dispatchers.IO) {
+                        registerUsbHotplugReceiver(vmInstance)
+                        attachAllUsbDevices(vmInstance)
                     }
                 }
 
-                val timeoutSec = adjustTimeout(json.getBootTimeoutSecs().toLong())
-
-                if (_vmState.value !is VmState.Running) {
-                    if (context.resources.getBoolean(R.bool.soong_generated_cidata)) {
-                        discoveryTimeoutJob = repositoryScope.launch {
-                            delay(TimeUnit.SECONDS.toMillis(timeoutSec.toLong()))
-                            if (_vmState.value == VmState.Starting) {
-                                _vmState.value =
-                                    VmState.Error(
-                                        RuntimeException("Timed out waiting for terminal service")
-                                    )
-                            }
-                        }
-                    } else {
-                        startTtydDiscovery(vm, timeoutSec.toLong())
-                    }
+                _vmState.value = VmState.Running(TerminalAddress("127.0.0.1", bridgePort, bridgeSecret))
+                autoShareFolders()
+                if (Application.useEmbeddedDisplay) {
+                    startDesktopSession()
                 }
             } catch (e: Exception) {
-                handleVmError(virtualMachine, "Failed to start VM", e)
+                Log.e(TAG, "Failed to start LXC container", e)
+                _vmState.value = VmState.Error("Failed to start LXC: ${e.message}", e)
             }
         }
     }
 
-    private fun setGpuConfig(
-        context: Context,
-        builder: VirtualMachineCustomImageConfig.Builder,
-        waylandBridgeEnabled: Boolean,
-    ) {
-        if (GraphicsManager.getInstance(context).isGfxstreamEnabled()) {
-            builder.addParam("gfxstream_enabled")
-            // Force Weston's pixman renderer on devices where the GL renderer crashes.
-            // Scoped per-device via RRO (weston_force_pixman); weston_start reads this from the
-            // cmdline.
-            if (GraphicsManager.getInstance(context).isWestonForcePixman) {
-                builder.addParam("weston_force_pixman")
-            }
-            val gpuConfigBuilder =
-                VirtualMachineCustomImageConfig.GpuConfig.Builder()
-                    .setRendererUseEgl(false)
-                    .setContextTypes(arrayOf<String>("gfxstream-vulkan"))
-                    // TODO(b/492372616): check if we need to set these features for kernel 6.12
-                    .setRendererFeatures(
-                        "VulkanDisableCoherentMemoryAndEmulate:enabled;VulkanAllocateHostVisibleAsUdmabuf:enabled;ExternalBlob:enabled"
+    fun startWestonDesktop() = startDesktopSession()
+
+    fun startDesktopSession() {
+        repositoryScope.launch(Dispatchers.IO) {
+            try {
+                val root = LxcRootClient.getService(context, 10)
+                val name = LxcConfigGenerator.CONTAINER_NAME
+                val lxcPath = LxcConfigGenerator.lxcBaseDir(context).absolutePath
+                val libDir = context.applicationInfo.nativeLibraryDir
+                val runDir = File(context.filesDir, "run").absolutePath
+                val rootfsDir = LxcConfigGenerator.rootfsDir(context).absolutePath
+                val attachBin = File(libDir, "liblxc_attach.so").absolutePath
+
+                installNoMemfdIfAvailable(root, rootfsDir)
+                val gm = GraphicsManager.getInstance(context)
+                val waylandBridge = !Application.useEmbeddedDisplay
+                val metrics = context.resources.displayMetrics
+                val dw = (metrics.widthPixels * displayScale).toInt().coerceAtLeast(320)
+                val dh = (metrics.heightPixels * displayScale).toInt().coerceAtLeast(240)
+                val kumquatReady = kumquatProcess?.isAlive == true &&
+                    LxcConfigGenerator.kumquatSocketFile(context).exists()
+                val useGpu = isGfxstreamEnabled() && (
+                    (kumquatReady && root.fileExists("$rootfsDir${LxcConfigGenerator.GFXSTREAM_ICD_PATH}")) ||
+                        (root.fileExists("/dev/kgsl-3d0") &&
+                            root.fileExists("$rootfsDir/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"))
                     )
-
-            val pfd = Application.getWaylandSocketFileOPathFd(context)
-            Log.i(TAG, "setGpuConfig: waylandSocketFd set to $pfd")
-            if (pfd != null && waylandBridgeEnabled) {
-                gpuConfigBuilder.setWaylandSocketFd(pfd)
-            }
-
-            builder.setGpuConfig(gpuConfigBuilder.build())
-        }
-    }
-
-    private fun setDisplayConfig(builder: VirtualMachineCustomImageConfig.Builder) {
-        // Set a placeholder display config to prevent gfxstream from crashing when it's enabled.
-        // It will be replaced with the actual resolution once the surface is created.
-        builder
-            .setDisplayConfig(
-                VirtualMachineCustomImageConfig.DisplayConfig.Builder()
-                    .setWidth(1280)
-                    .setHeight(720)
-                    .setHorizontalDpi(160)
-                    .setVerticalDpi(160)
-                    .setRefreshRate(60)
-                    .build()
-            )
-            .useKeyboard(true)
-            .useMouse(true)
-            .useTouch(true)
-            .useTrackpad(true)
-    }
-
-    private fun startTtydDiscovery(vm: VirtualMachine, timeoutSecs: Long) {
-        val executor = Executors.newSingleThreadExecutor()
-        val nsdManager = context.getSystemService<NsdManager>(NsdManager::class.java)!!
-        val queryInfo = NsdServiceInfo()
-        queryInfo.serviceType = "_http._tcp"
-        queryInfo.serviceName = "ttyd"
-
-        var isDiscovered = false
-
-        val callback =
-            object : NsdManager.ServiceInfoCallback {
-                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
-
-                override fun onServiceInfoCallbackUnregistered() {
-                    executor.shutdown()
+                val displayConf = buildString {
+                    appendLine("wayland_bridge=$waylandBridge")
+                    appendLine("gfxstream_enabled=$useGpu")
+                    appendLine("weston_force_pixman=${gm.isWestonForcePixman || !useGpu}")
+                    appendLine("display_width=$dw")
+                    appendLine("display_height=$dh")
                 }
+                root.mkdirs("$rootfsDir/etc/ferrochrome", "0755")
+                root.writeTextFile("$rootfsDir/etc/ferrochrome/display.conf", displayConf)
 
-                override fun onServiceLost() {}
+                val westonStartScript = context.assets.open("weston_start").bufferedReader().use { it.readText() }
+                val westonStartPath = "$rootfsDir/usr/local/bin/weston_start"
+                root.writeTextFile(westonStartPath, westonStartScript)
+                root.execArgs(arrayOf("chmod", "0755", westonStartPath))
 
-                override fun onServiceUpdated(info: NsdServiceInfo) {
-                    val hasUsableAddress = info.hostAddresses.any { !it.isLinkLocalAddress }
+                if (waylandBridge) return@launch
 
-                    if (!hasUsableAddress) {
-                        return
-                    }
-
-                    if (!isDiscovered) {
-                        isDiscovered = true
-                        try {
-                            nsdManager.unregisterServiceInfoCallback(this)
-                        } catch (e: IllegalArgumentException) {
-                            // Ignore if already unregistered
-                        }
-                        val ipAddress =
-                            info.hostAddresses
-                                .firstOrNull { !it.isLinkLocalAddress }!!
-                                .hostAddress!!
-                        val port = info.port
-
-                        repositoryScope.launch {
-                            if (vm == virtualMachine && _vmState.value == VmState.Starting) {
-                                discoveryTimeoutJob?.cancel()
-                                updateVmStateToRunning(
-                                    VmState.Running(TerminalAddress(ipAddress, port))
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-        nsdManager.registerServiceInfoCallback(queryInfo, executor, callback)
-
-        discoveryTimeoutJob = repositoryScope.launch {
-            try {
-                delay(TimeUnit.SECONDS.toMillis(timeoutSecs))
-                if (!isDiscovered) {
-                    if (_vmState.value !is VmState.Running) {
-                        _vmState.value =
-                            VmState.Error(
-                                RuntimeException("Timed out waiting for terminal service")
-                            )
-                    }
-                }
-            } finally {
-                // Ensures NsdManager callback is reliably unregistered even if this coroutine
-                // is cancelled mid-execution upon early VM teardown or successful connection.
-                withContext(NonCancellable) {
-                    try {
-                        nsdManager.unregisterServiceInfoCallback(callback)
-                    } catch (e: IllegalArgumentException) {
-                        // Ignore if already unregistered
-                    }
-                }
+                val cmd =
+                    "LD_LIBRARY_PATH='$libDir' XDG_RUNTIME_DIR='$runDir' TMPDIR='$runDir' '$attachBin' -n '$name' -P '$lxcPath' -- " +
+                    "env -u LD_LIBRARY_PATH PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp " +
+                    "/usr/local/bin/weston_start"
+                val rc = root.execShell(cmd)
+                Log.i(TAG, "weston_start exit=$rc")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to invoke weston_start", e)
             }
         }
     }
 
-    private fun canUseTtydOverVsock(): Boolean {
-        val buildId = InstalledImage.getDefault(context).buildInfo?.buildId ?: 0
-        val FIRST_VERSION_SUPPORTS_TTYD_VSOCK = 5106
-        return buildId >= FIRST_VERSION_SUPPORTS_TTYD_VSOCK
-    }
-
-    internal fun isStoppingOrStopped(vm: VirtualMachine): Boolean {
-        return vm != virtualMachine ||
-            _vmState.value == VmState.Stopping ||
-            _vmState.value == VmState.Stopped
-    }
-
-    private fun cleanup(targetState: VmState) {
-        discoveryTimeoutJob?.cancel()
-        usbPreferenceJob?.cancel()
-        _guestAgentController.value?.stop()
-        unregisterUsbPreferenceListener()
-        unregisterUsbHotplugReceiver()
-        attachedUsbDevices.clear()
-        virtualMachine = null
-        _vmState.value = targetState
-    }
-
-    suspend fun initiateStop() =
-        withContext(vmDispatcher) {
-            if (_vmState.value == VmState.Stopped || _vmState.value == VmState.Stopping)
-                return@withContext
-
-            _vmState.value = VmState.Stopping
-            val vm = virtualMachine
-            if (vm == null || vm.status == VirtualMachine.STATUS_STOPPED) {
-                Log.i(TAG, "VM is not running (status: ${vm?.status ?: "null"}), skipping stop")
-                cleanup(VmState.Stopped)
-                return@withContext
+    suspend fun stop() = withContext(vmDispatcher) {
+        if (_vmState.value == VmState.Stopped) return@withContext
+        _vmState.value = VmState.Stopping
+        try {
+            usbPreferenceJob?.cancel()
+            unregisterPreferenceListener()
+            unregisterUsbHotplugReceiver()
+            attachedUsbDevices.clear()
+            debianServiceBinder?.close()
+            debianServiceBinder = null
+            _guestAgentController.value?.stop()
+            _guestAgentController.value = null
+            ttydBridge?.stop()
+            ttydBridge = null
+            stopKumquatServer()
+            withContext(Dispatchers.IO) {
+                val root = LxcRootClient.getService(context, 10)
+                root.stopContainer(
+                    LxcConfigGenerator.CONTAINER_NAME,
+                    LxcConfigGenerator.lxcBaseDir(context).absolutePath,
+                    context.applicationInfo.nativeLibraryDir,
+                    true,
+                )
+                root.execArgs(
+                    arrayOf(
+                        "rm", "-f",
+                        LxcConfigGenerator.agentSocketFile(context).absolutePath,
+                        LxcConfigGenerator.ttydSocketFile(context).absolutePath,
+                    )
+                )
             }
-
-            try {
-                withContext(Dispatchers.IO) { vm.stop() }
-            } catch (e: VirtualMachineException) {
-                Log.w(TAG, "Failed to stop VM, forcing stopped state", e)
-                cleanup(VmState.Stopped)
-            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error stopping LXC", e)
+        } finally {
+            lxcVm = null
+            virtualMachine = null
+            _vmState.value = VmState.Stopped
         }
-
-    suspend fun stop() =
-        withContext(vmDispatcher) {
-            if (_vmState.value == VmState.Stopped) return@withContext
-            if (_vmState.value == VmState.Stopping) {
-                waitForStop()
-                return@withContext
-            }
-
-            initiateStop()
-            waitForStop()
-        }
-
-    private suspend fun waitForStop() {
-        _vmState.first { it != VmState.Stopping }
     }
 
     fun stopInBackground() {
         repositoryScope.launch { stop() }
     }
 
-    internal fun handleVmStopped(vm: VirtualMachine, targetState: VmState) {
-        if (vm == virtualMachine) {
-            cleanup(targetState)
-        }
-    }
-
-    internal fun handleVmError(vm: VirtualMachine?, message: String, exception: Exception? = null) {
-        if (vm == virtualMachine) {
-            _vmState.value = exception?.let { VmState.Error(message, it) } ?: VmState.Error(message)
-            // This eventually calls `ForwarderHost.shutdown`, which is a blocking jni call. We're
-            // keeping it on the control thread until we see hangs/errors.
-            _guestAgentController.value?.stop()
-        }
-    }
-
-    private fun calculateSparseDiskSize(): Long {
-        // Create a sparse file with 95% of the total size for storage ballooning.
-        val statFs = StatFs(context.filesDir.absolutePath)
-        val hostSize = statFs.totalBytes
-        return roundUp(hostSize * GUEST_SPARSE_DISK_SIZE_PERCENTAGE / 100)
-    }
-
-    private fun truncateDiskIfNecessary(image: InstalledImage) {
-        val curSize = image.getApparentSize()
-        val physicalSize = image.getPhysicalSize()
-
-        val expectedSize = calculateSparseDiskSize()
-        Log.d(
-            TAG,
-            "rootfs apparent size=$curSize, physical size=$physicalSize, expectedSize=$expectedSize",
-        )
-
-        if (curSize != expectedSize) {
-            try {
-                image.truncate(expectedSize)
-            } catch (e: IOException) {
-                throw RuntimeException("Failed to truncate a disk", e)
+    fun autoShareFolders() {
+        if (!Flags.selectiveHostFileSharing()) return
+        val vm = lxcVm ?: return
+        if (_vmState.value !is VmState.Running) return
+        repositoryScope.launch(Dispatchers.IO) {
+            val uris = SafUriResolver.getSharedFolders(context).toList()
+            for (uriStr in uris) {
+                val path = SafUriResolver.resolveUriToPath(context, Uri.parse(uriStr)) ?: continue
+                try { vm.shareDirectory(path) } catch (e: Exception) {
+                    Log.e(TAG, "Failed to auto-share $path", e)
+                }
             }
         }
     }
 
-    private const val GUEST_SPARSE_DISK_SIZE_PERCENTAGE = 95
-
-    private const val ACTION_USB_PERMISSION = "com.android.virtualization.terminal.USB_PERMISSION"
-
-    private fun registerUsbPreferenceListener() {
-        if (!Flags.terminalUsbSupport()) return
-        val sharedPref =
-            context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
-        sharedPref.registerOnSharedPreferenceChangeListener(sharedPreferenceChangeListener)
+    suspend fun shareDirectory(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!Flags.selectiveHostFileSharing()) {
+            return@withContext Result.failure(IllegalStateException("Feature flag disabled"))
+        }
+        val path = SafUriResolver.resolveUriToPath(context, uri)
+            ?: return@withContext Result.failure(IllegalArgumentException("Failed to resolve URI to path"))
+        val vm = lxcVm
+        if (vm != null && _vmState.value is VmState.Running) {
+            try {
+                vm.shareDirectory(path)
+            } catch (e: Exception) {
+                return@withContext Result.failure(e)
+            }
+        }
+        SafUriResolver.addSharedFolder(context, uri.toString())
+        loadSharedFolders()
+        Result.success(Unit)
     }
 
-    private fun unregisterUsbPreferenceListener() {
-        if (!Flags.terminalUsbSupport()) return
-        val sharedPref =
-            context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
-        sharedPref.unregisterOnSharedPreferenceChangeListener(sharedPreferenceChangeListener)
+    suspend fun unshareDirectory(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!Flags.selectiveHostFileSharing()) {
+            return@withContext Result.failure(IllegalStateException("Feature flag disabled"))
+        }
+        val path = SafUriResolver.resolveUriToPath(context, uri)
+            ?: return@withContext Result.failure(IllegalArgumentException("Failed to resolve URI to path"))
+        val vm = lxcVm
+        if (vm != null && _vmState.value is VmState.Running) {
+            try {
+                vm.unshareDirectory(path)
+            } catch (e: Exception) {
+                return@withContext Result.failure(e)
+            }
+        }
+        SafUriResolver.removeSharedFolder(context, uri.toString())
+        loadSharedFolders()
+        Result.success(Unit)
+    }
+
+    private fun registerPreferenceListener() {
+        val prefs = context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.registerOnSharedPreferenceChangeListener(sharedPreferenceChangeListener)
+    }
+
+    private fun unregisterPreferenceListener() {
+        val prefs = context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.unregisterOnSharedPreferenceChangeListener(sharedPreferenceChangeListener)
     }
 
     private fun isUsbPassthroughEnabled(): Boolean {
         if (!Flags.terminalUsbSupport()) return false
-        val sharedPref =
-            context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
-        return sharedPref.getBoolean(SettingsViewModel.KEY_USB_PASSTHROUGH, false)
+        val prefs = context.getSharedPreferences(SettingsViewModel.PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(SettingsViewModel.KEY_USB_PASSTHROUGH, false)
     }
 
-    private fun attachAllUsbDevices(vm: VirtualMachine) {
+    private fun attachAllUsbDevices(vm: LxcVmHandle) {
         if (!isUsbPassthroughEnabled()) return
         val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
-        val deviceList = usbManager.deviceList
-        Log.i(TAG, "Scanning for USB devices... Found ${deviceList.size} devices")
-        for (device in deviceList.values) {
-            if (usbDenylist.isDenylisted(device)) {
-                Log.i(TAG, "Skipping denylisted USB device: ${device.deviceName}")
-                continue
-            }
+        for (device in usbManager.deviceList.values) {
+            if (usbDenylist.isDenylisted(device)) continue
             if (!usbManager.hasPermission(device)) {
-                Log.i(TAG, "Requesting permission for USB device: ${device.deviceName}")
                 requestUsbPermission(usbManager, device)
             } else {
                 openAndAttachDevice(vm, usbManager, device)
@@ -847,167 +1034,94 @@ object VmController {
 
     private fun requestUsbPermission(usbManager: UsbManager, device: UsbDevice) {
         repositoryScope.launch(Dispatchers.Main) {
-            val permissionIntent =
-                PendingIntent.getBroadcast(
-                    context,
-                    0,
-                    Intent(ACTION_USB_PERMISSION).apply { setPackage(context.packageName) },
-                    PendingIntent.FLAG_MUTABLE,
-                )
-
+            val permissionIntent = PendingIntent.getBroadcast(
+                context,
+                0,
+                Intent(ACTION_USB_PERMISSION).apply { setPackage(context.packageName) },
+                PendingIntent.FLAG_MUTABLE,
+            )
             val filter = IntentFilter(ACTION_USB_PERMISSION)
             context.registerReceiver(
                 object : BroadcastReceiver() {
                     override fun onReceive(context: Context, intent: Intent) {
-                        if (ACTION_USB_PERMISSION == intent.action) {
-                            synchronized(this) {
-                                val dev: UsbDevice? =
-                                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                                if (
-                                    intent.getBooleanExtra(
-                                        UsbManager.EXTRA_PERMISSION_GRANTED,
-                                        false,
-                                    )
-                                ) {
-                                    dev?.let {
-                                        virtualMachine?.let { vm ->
-                                            repositoryScope.launch(Dispatchers.IO) {
-                                                if (isUsbPassthroughEnabled()) {
-                                                    openAndAttachDevice(vm, usbManager, it)
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Log.d(TAG, "Permission denied for device $dev")
+                        if (ACTION_USB_PERMISSION == intent.action &&
+                            intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        ) {
+                            @Suppress("DEPRECATION")
+                            val dev: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                            val vm = lxcVm
+                            if (dev != null && vm != null) {
+                                repositoryScope.launch(Dispatchers.IO) {
+                                    if (isUsbPassthroughEnabled()) openAndAttachDevice(vm, usbManager, dev)
                                 }
                             }
                         }
-                        context.unregisterReceiver(this)
+                        try { context.unregisterReceiver(this) } catch (_: Exception) {}
                     }
                 },
                 filter,
                 Context.RECEIVER_NOT_EXPORTED,
             )
-
             usbManager.requestPermission(device, permissionIntent)
         }
     }
 
-    private fun openAndAttachDevice(vm: VirtualMachine, usbManager: UsbManager, device: UsbDevice) {
+    private fun openAndAttachDevice(vm: LxcVmHandle, usbManager: UsbManager, device: UsbDevice) {
         if (!isUsbPassthroughEnabled()) return
         synchronized(attachedUsbDevices) {
-            if (attachedUsbDevices.contains(device)) {
-                Log.i(TAG, "USB device already attached: ${device.deviceName}")
-                return
-            }
+            if (attachedUsbDevices.contains(device)) return
         }
         try {
-            val connection = usbManager.openDevice(device)
-            if (connection != null) {
-                try {
-                    Log.i(
-                        TAG,
-                        "Attaching USB device: ${device.deviceName} (VID=${device.vendorId}, PID=${device.productId})",
-                    )
-                    vm.attachUsbDevice(connection)
-                    attachedUsbDevices.add(device)
-                } finally {
-                    connection.close()
-                }
-            } else {
-                Log.e(
-                    TAG,
-                    "Failed to open USB device (Returned null connection): ${device.deviceName} " +
-                        "(VID=${device.vendorId}, PID=${device.productId}, Class=${device.deviceClass})",
-                )
+            val conn = usbManager.openDevice(device) ?: return
+            try {
+                vm.attachUsbDevice(conn, device)
+                attachedUsbDevices.add(device)
+            } finally {
+                conn.close()
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Exception while attaching USB device ${device.deviceName}", e)
+            Log.e(TAG, "Failed to attach USB device ${device.deviceName}", e)
         }
     }
 
-    private val usbReceiverLock = Any()
-    private var usbHotplugReceiver: BroadcastReceiver? = null
-
-    private fun registerUsbHotplugReceiver(vm: VirtualMachine) {
+    private fun registerUsbHotplugReceiver(vm: LxcVmHandle) {
         if (!isUsbPassthroughEnabled()) return
         synchronized(usbReceiverLock) {
             if (usbHotplugReceiver != null) return
             val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
-            val filter =
-                IntentFilter().apply {
-                    addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-                    addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-                }
-
-            val receiver =
-                object : BroadcastReceiver() {
-                    override fun onReceive(context: Context, intent: Intent) {
-                        val action = intent.action
-                        val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                        device?.let { dev ->
-                            repositoryScope.launch(Dispatchers.IO) {
-                                if (UsbManager.ACTION_USB_DEVICE_ATTACHED == action) {
-                                    Log.i(
-                                        TAG,
-                                        "USB Device Attached: ${dev.deviceName} (VID=${dev.vendorId}, PID=${dev.productId})",
-                                    )
-                                    if (!isUsbPassthroughEnabled()) {
-                                        return@launch
-                                    }
-                                    if (usbDenylist.isDenylisted(dev)) {
-                                        Log.i(
-                                            TAG,
-                                            "Skipping denylisted USB device: ${dev.deviceName}",
-                                        )
-                                        return@launch
-                                    }
-                                    if (!usbManager.hasPermission(dev)) {
-                                        Log.i(
-                                            TAG,
-                                            "Requesting permission for dynamically attached USB device: ${dev.deviceName}",
-                                        )
-                                        requestUsbPermission(usbManager, dev)
-                                    } else {
-                                        openAndAttachDevice(vm, usbManager, dev)
-                                    }
-                                } else if (UsbManager.ACTION_USB_DEVICE_DETACHED == action) {
-                                    Log.i(
-                                        TAG,
-                                        "USB Device Detached: ${dev.deviceName} (VID=${dev.vendorId}, PID=${dev.productId})",
-                                    )
-                                    try {
-                                        vm.detachUsbDevice(dev)
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "Failed to detach USB device", e)
-                                    } finally {
-                                        attachedUsbDevices.remove(dev)
-                                    }
-                                }
+            val filter = IntentFilter().apply {
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    @Suppress("DEPRECATION")
+                    val dev: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    dev ?: return
+                    repositoryScope.launch(Dispatchers.IO) {
+                        when (intent.action) {
+                            UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                                if (!isUsbPassthroughEnabled() || usbDenylist.isDenylisted(dev)) return@launch
+                                if (!usbManager.hasPermission(dev)) requestUsbPermission(usbManager, dev)
+                                else openAndAttachDevice(vm, usbManager, dev)
+                            }
+                            UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                                try { vm.detachUsbDevice(dev) } catch (_: Exception) {}
+                                finally { attachedUsbDevices.remove(dev) }
                             }
                         }
                     }
                 }
-            try {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-                usbHotplugReceiver = receiver
-                Log.i(TAG, "Dynamic USB hotplug broadcast receiver registered successfully.")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to register USB hotplug receiver", e)
             }
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            usbHotplugReceiver = receiver
         }
     }
 
     private fun unregisterUsbHotplugReceiver() {
         synchronized(usbReceiverLock) {
             usbHotplugReceiver?.let {
-                try {
-                    context.unregisterReceiver(it)
-                    Log.i(TAG, "Dynamic USB hotplug broadcast receiver unregistered.")
-                } catch (e: Exception) {
-                    /* ignore */
-                }
+                try { context.unregisterReceiver(it) } catch (_: Exception) {}
                 usbHotplugReceiver = null
             }
         }
@@ -1015,221 +1129,150 @@ object VmController {
 
     private fun onUsbPassthroughPreferenceChanged(enabled: Boolean) {
         if (!Flags.terminalUsbSupport()) return
-        val vm = virtualMachine
-        if (vm == null || vm.status != VirtualMachine.STATUS_RUNNING) return
-
-        usbPreferenceJob?.cancel()
-        usbPreferenceJob =
-            repositoryScope.launch(Dispatchers.IO) {
-                if (enabled) {
-                    registerUsbHotplugReceiver(vm)
-                    attachAllUsbDevices(vm)
-                } else {
-                    unregisterUsbHotplugReceiver()
-                    val devices =
-                        synchronized(attachedUsbDevices) {
-                            val list = attachedUsbDevices.toList()
-                            attachedUsbDevices.clear()
-                            list
-                        }
-                    for (dev in devices) {
-                        try {
-                            Log.i(
-                                TAG,
-                                "Detaching USB device due to passthrough disabled: ${dev.deviceName}",
-                            )
-                            vm.detachUsbDevice(dev)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Failed to detach USB device ${dev.deviceName}", e)
-                        }
-                    }
-                }
-            }
-    }
-
-    private fun updateVmStateToRunning(state: VmState.Running) {
-        _vmState.value = state
-        autoShareFolders()
-    }
-
-    fun autoShareFolders() {
-        if (!Flags.selectiveHostFileSharing()) {
-            return
-        }
-        val vm = virtualMachine ?: return
+        val vm = lxcVm ?: return
         if (_vmState.value !is VmState.Running) return
-        repositoryScope.launch {
-            try {
-                val uris = SafUriResolver.getSharedFolders(context).toList()
-                Log.i(TAG, "Auto-sharing folders on startup: $uris")
-                for (uriStr in uris) {
-                    val uri = android.net.Uri.parse(uriStr)
-                    val path = SafUriResolver.resolveUriToPath(context, uri)
-                    if (path != null) {
-                        try {
-                            vm.shareDirectory(path)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Failed to auto-share folder (exception): $path", e)
-                        }
-                    } else {
-                        Log.e(TAG, "Failed to resolve URI to path: $uriStr")
-                    }
+        usbPreferenceJob?.cancel()
+        usbPreferenceJob = repositoryScope.launch(Dispatchers.IO) {
+            if (enabled) {
+                registerUsbHotplugReceiver(vm)
+                attachAllUsbDevices(vm)
+            } else {
+                unregisterUsbHotplugReceiver()
+                val list = synchronized(attachedUsbDevices) {
+                    attachedUsbDevices.toList().also { attachedUsbDevices.clear() }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to auto-share folders on startup", e)
+                for (dev in list) {
+                    try { vm.detachUsbDevice(dev) } catch (_: Exception) {}
+                }
             }
         }
     }
 
-    suspend fun shareDirectory(uri: android.net.Uri): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            if (!Flags.selectiveHostFileSharing()) {
-                return@withContext Result.failure(IllegalStateException("Feature flag disabled"))
-            }
-            val path =
-                SafUriResolver.resolveUriToPath(context, uri)
-                    ?: return@withContext Result.failure(
-                        IllegalArgumentException("Failed to resolve URI to path")
-                    )
-            val vm = virtualMachine
-            if (vm != null && _vmState.value is VmState.Running) {
-                try {
-                    vm.shareDirectory(path)
-                } catch (e: Exception) {
-                    return@withContext Result.failure(e)
-                }
-            }
-            SafUriResolver.addSharedFolder(context, uri.toString())
-            loadSharedFolders()
-            Result.success(Unit)
-        }
-
-    suspend fun unshareDirectory(uri: android.net.Uri): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            if (!Flags.selectiveHostFileSharing()) {
-                return@withContext Result.failure(IllegalStateException("Feature flag disabled"))
-            }
-            val path =
-                SafUriResolver.resolveUriToPath(context, uri)
-                    ?: return@withContext Result.failure(
-                        IllegalArgumentException("Failed to resolve URI to path")
-                    )
-            val vm = virtualMachine
-            if (vm != null && _vmState.value is VmState.Running) {
-                try {
-                    vm.unshareDirectory(path)
-                } catch (e: Exception) {
-                    return@withContext Result.failure(e)
-                }
-            }
-            SafUriResolver.removeSharedFolder(context, uri.toString())
-            loadSharedFolders()
-            Result.success(Unit)
-        }
-}
-
-private class VmCallback(private val context: Context, private val vmName: String) :
-    VirtualMachineCallback {
-    private val TAG = Constants.TAG
-
-    override fun onPayloadStarted(vm: VirtualMachine) {}
-
-    override fun onPayloadReady(vm: VirtualMachine) {}
-
-    override fun onPayloadFinished(vm: VirtualMachine, exitCode: Int) {}
-
-    override fun onError(vm: VirtualMachine, errorCode: Int, message: String) {
-        if (vm != VmController.virtualMachine) return
-
-        VmController.repositoryScope.launch {
-            if (vm != VmController.virtualMachine) return@launch
-            Log.e(TAG, "VM error: $message ($errorCode)")
-            VmController.handleVmError(vm, "VM error: $message")
+    private fun dispatchMousePoint(
+        activityId: Long,
+        action: Int,
+        x: Float,
+        y: Float,
+        buttonState: Int,
+        eventTime: Long,
+        vScroll: Float = 0f,
+        hScroll: Float = 0f,
+    ) {
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_MOUSE
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            if (vScroll != 0f) setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+            if (hScroll != 0f) setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+        })
+        val ev = MotionEvent.obtain(
+            eventTime, eventTime, action, 1, props, coords,
+            syntheticMetaState, buttonState, 1f, 1f, 0, 0,
+            InputDevice.SOURCE_MOUSE, 0,
+        )
+        try {
+            Application.appObject.motionEventHandler(activityId, ev)
+        } finally {
+            ev.recycle()
         }
     }
 
-    override fun onStopped(vm: VirtualMachine, reason: Int) {
-        if (vm != VmController.virtualMachine) return
-
-        VmController.repositoryScope.launch {
-            if (vm != VmController.virtualMachine) return@launch
-
-            Log.i(TAG, "VM stopped. reason: $reason")
-            val oomDetected =
-                withContext(Dispatchers.IO) {
-                    Logger.waitForLoggingToFinish()
-                    Logger.isOomDetected(context, vmName)
-                }
-
-            if (vm != VmController.virtualMachine) {
-                Log.d(TAG, "Ignoring onStopped for old VM instance after logging sync")
-                return@launch
-            }
-
-            val isExpectedStop =
-                VmController.vmState.value == VmState.Stopping ||
-                    VmController.vmState.value == VmState.Stopped
-            val targetState =
-                if (
-                    reason == VirtualMachineCallback.STOP_REASON_SHUTDOWN ||
-                        (reason == VirtualMachineCallback.STOP_REASON_KILLED && isExpectedStop)
-                ) {
-                    VmState.Stopped
-                } else if (reason == VirtualMachineCallback.STOP_REASON_REBOOT) {
-                    if (oomDetected) {
-                        VmController.OomException()
-                        VmState.Error(VmController.OomException())
-                    } else {
-                        VmState.Rebooting
-                    }
-                } else {
-                    Log.e(TAG, "VM stopped unexpectedly. reason: $reason")
-                    if (oomDetected) {
-                        VmState.Error(VmController.OomException())
-                    } else {
-                        VmState.Error("VM stopped unexpectedly: $reason")
-                    }
-                }
-            VmController.handleVmStopped(vm, targetState)
+    private fun updateSyntheticMeta(keyCode: Int, down: Boolean) {
+        val mask = when (keyCode) {
+            KeyEvent.KEYCODE_SHIFT_LEFT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+            KeyEvent.KEYCODE_SHIFT_RIGHT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON
+            KeyEvent.KEYCODE_CTRL_LEFT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+            KeyEvent.KEYCODE_CTRL_RIGHT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_RIGHT_ON
+            KeyEvent.KEYCODE_ALT_LEFT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+            KeyEvent.KEYCODE_ALT_RIGHT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
+            else -> 0
+        }
+        if (mask != 0) {
+            syntheticMetaState = if (down) syntheticMetaState or mask else syntheticMetaState and mask.inv()
         }
     }
 
-    override fun onGuestAgentRegistered(vm: VirtualMachine, port: Int) {
-        if (vm != VmController.virtualMachine) return
-
-        VmController.repositoryScope.launch {
-            if (VmController.isStoppingOrStopped(vm)) return@launch
-
-            Log.d(TAG, "Guest agent registered on port $port. Imply AIDL connection")
-
-            val result =
-                runCatching {
-                        // `connectToVsockServer` may block, but we're keeping it on the control
-                        // thread until we see hangs/errors.
-                        val guestAgentBinder = vm.connectToVsockServer(port.toLong())
-                        val guestAgent = IGuestAgent.Stub.asInterface(guestAgentBinder)
-                        val binder = guestAgent.getAgentExtension(IDebianService.DESCRIPTOR)
-                        if (binder == null) {
-                            throw RuntimeException("getAgentExtension() shouldn't return null")
-                        }
-                        val debianService = IDebianService.Stub.asInterface(binder)
-                        Triple(guestAgent, debianService, vm.cid)
-                    }
-                    .onFailure { e -> Log.w(TAG, "Failed to setup guest agent connection", e) }
-
-            val exception = result.exceptionOrNull()
-            if (exception != null) {
-                VmController.handleVmError(
-                    vm,
-                    "Failed to connect to guest agent",
-                    exception as? Exception,
-                )
-                return@launch
-            }
-
-            val (guestAgent, debianService, cid) = result.getOrThrow()
-            VmController._guestAgentController.value?.start(vm, guestAgent, debianService)
-            Log.d(TAG, "Guest agent ready")
-        }
+    private fun evdevToAndroidKeyCode(scanCode: Short): Int? = when (scanCode.toInt()) {
+        0x1E -> KeyEvent.KEYCODE_A
+        0x30 -> KeyEvent.KEYCODE_B
+        0x2E -> KeyEvent.KEYCODE_C
+        0x20 -> KeyEvent.KEYCODE_D
+        0x12 -> KeyEvent.KEYCODE_E
+        0x21 -> KeyEvent.KEYCODE_F
+        0x22 -> KeyEvent.KEYCODE_G
+        0x23 -> KeyEvent.KEYCODE_H
+        0x17 -> KeyEvent.KEYCODE_I
+        0x24 -> KeyEvent.KEYCODE_J
+        0x25 -> KeyEvent.KEYCODE_K
+        0x26 -> KeyEvent.KEYCODE_L
+        0x32 -> KeyEvent.KEYCODE_M
+        0x31 -> KeyEvent.KEYCODE_N
+        0x18 -> KeyEvent.KEYCODE_O
+        0x19 -> KeyEvent.KEYCODE_P
+        0x10 -> KeyEvent.KEYCODE_Q
+        0x13 -> KeyEvent.KEYCODE_R
+        0x1F -> KeyEvent.KEYCODE_S
+        0x14 -> KeyEvent.KEYCODE_T
+        0x16 -> KeyEvent.KEYCODE_U
+        0x2F -> KeyEvent.KEYCODE_V
+        0x11 -> KeyEvent.KEYCODE_W
+        0x2D -> KeyEvent.KEYCODE_X
+        0x15 -> KeyEvent.KEYCODE_Y
+        0x2C -> KeyEvent.KEYCODE_Z
+        0x3B -> KeyEvent.KEYCODE_F1
+        0x3C -> KeyEvent.KEYCODE_F2
+        0x3D -> KeyEvent.KEYCODE_F3
+        0x3E -> KeyEvent.KEYCODE_F4
+        0x3F -> KeyEvent.KEYCODE_F5
+        0x40 -> KeyEvent.KEYCODE_F6
+        0x41 -> KeyEvent.KEYCODE_F7
+        0x42 -> KeyEvent.KEYCODE_F8
+        0x43 -> KeyEvent.KEYCODE_F9
+        0x44 -> KeyEvent.KEYCODE_F10
+        0x57 -> KeyEvent.KEYCODE_F11
+        0x58 -> KeyEvent.KEYCODE_F12
+        0x0B -> KeyEvent.KEYCODE_0
+        0x02 -> KeyEvent.KEYCODE_1
+        0x03 -> KeyEvent.KEYCODE_2
+        0x04 -> KeyEvent.KEYCODE_3
+        0x05 -> KeyEvent.KEYCODE_4
+        0x06 -> KeyEvent.KEYCODE_5
+        0x07 -> KeyEvent.KEYCODE_6
+        0x08 -> KeyEvent.KEYCODE_7
+        0x09 -> KeyEvent.KEYCODE_8
+        0x0A -> KeyEvent.KEYCODE_9
+        0x39 -> KeyEvent.KEYCODE_SPACE
+        0x1C -> KeyEvent.KEYCODE_ENTER
+        0x0E -> KeyEvent.KEYCODE_DEL
+        0x6F -> KeyEvent.KEYCODE_FORWARD_DEL
+        0x0F -> KeyEvent.KEYCODE_TAB
+        0x01 -> KeyEvent.KEYCODE_ESCAPE
+        0x0C -> KeyEvent.KEYCODE_MINUS
+        0x0D -> KeyEvent.KEYCODE_EQUALS
+        0x1A -> KeyEvent.KEYCODE_LEFT_BRACKET
+        0x1B -> KeyEvent.KEYCODE_RIGHT_BRACKET
+        0x2B -> KeyEvent.KEYCODE_BACKSLASH
+        0x27 -> KeyEvent.KEYCODE_SEMICOLON
+        0x28 -> KeyEvent.KEYCODE_APOSTROPHE
+        0x29 -> KeyEvent.KEYCODE_GRAVE
+        0x33 -> KeyEvent.KEYCODE_COMMA
+        0x34 -> KeyEvent.KEYCODE_PERIOD
+        0x35 -> KeyEvent.KEYCODE_SLASH
+        0x1D -> KeyEvent.KEYCODE_CTRL_LEFT
+        0x38 -> KeyEvent.KEYCODE_ALT_LEFT
+        0x2A -> KeyEvent.KEYCODE_SHIFT_LEFT
+        0x36 -> KeyEvent.KEYCODE_SHIFT_RIGHT
+        0x66 -> KeyEvent.KEYCODE_MOVE_HOME
+        0x6B -> KeyEvent.KEYCODE_MOVE_END
+        0x68 -> KeyEvent.KEYCODE_PAGE_UP
+        0x6D -> KeyEvent.KEYCODE_PAGE_DOWN
+        0x67 -> KeyEvent.KEYCODE_DPAD_UP
+        0x6C -> KeyEvent.KEYCODE_DPAD_DOWN
+        0x69 -> KeyEvent.KEYCODE_DPAD_LEFT
+        0x6A -> KeyEvent.KEYCODE_DPAD_RIGHT
+        else -> null
     }
 }

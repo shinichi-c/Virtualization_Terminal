@@ -243,7 +243,7 @@ class GuestDocumentsProvider : DocumentsProvider() {
                 add(
                     DocumentsContract.Document.COLUMN_FLAGS,
                     DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE or
-                        DocumentsContract.Document.FLAG_SUPPORTS_SUBTREE_SEARCH,
+                        0,
                 )
                 add(DocumentsContract.Document.COLUMN_SIZE, null)
                 add(DocumentsContract.Document.COLUMN_LAST_MODIFIED, 0L)
@@ -330,7 +330,7 @@ class GuestDocumentsProvider : DocumentsProvider() {
         )
     }
 
-    override fun querySearchDocuments(
+    fun querySearchDocumentsWithSignal(
         parentDocumentId: String,
         projection: Array<out String>?,
         queryArgs: Bundle,
@@ -1182,7 +1182,7 @@ class GuestDocumentsProvider : DocumentsProvider() {
             if (isDir) {
                 var flags =
                     DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE or
-                        DocumentsContract.Document.FLAG_SUPPORTS_SUBTREE_SEARCH
+                        0
                 if (documentId != HOME_DIR) {
                     flags =
                         flags or

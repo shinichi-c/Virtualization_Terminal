@@ -1,26 +1,13 @@
-/*
- * Copyright (C) 2025 The Android Open Source Project
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.android.virtualization.terminal
 
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.VmSocketAddress
 import android.util.Log
+import java.io.Closeable
 import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -39,11 +26,10 @@ class AndroidToVmBridge(
     private val errorCallback: (String) -> Unit,
     private val vmPort: Int = 7681,
     public val secretKey: String = UUID.randomUUID().toString(),
+    private val unixSocketPath: String? = null,
 ) {
-
     companion object {
         private const val TAG = "AndroidToVmBridge"
-        // 600 retries * 100ms = 60 seconds total wait
         private const val MAX_RETRIES = 600
         private const val RETRY_DELAY_MS = 100L
         private const val BUFFER_SIZE = 8192
@@ -53,12 +39,6 @@ class AndroidToVmBridge(
     private var serverSocket: ServerSocket? = null
     private val isRunning = AtomicBoolean(false)
 
-    /**
-     * Starts the bridge.
-     *
-     * @return The bound local TCP port, or null if failed.
-     */
-    // TODO(b/464250786): we should initiate this function when a guest agent reports its readiness
     fun start(): Int? {
         if (isRunning.get()) return serverSocket?.localPort
 
@@ -68,7 +48,8 @@ class AndroidToVmBridge(
             this.isRunning.set(true)
 
             val port = socket.localPort
-            Log.i(TAG, "Bridge started on 127.0.0.1:$port (Target VM: $vmCid:$vmPort)")
+            val target = unixSocketPath ?: "$vmCid:$vmPort"
+            Log.i(TAG, "Bridge started on 127.0.0.1:$port (Target VM: $target)")
 
             thread(name = "Bridge-Listener") { listenLoop(socket) }
             port
@@ -96,7 +77,6 @@ class AndroidToVmBridge(
                 thread(name = "Bridge-Client") { handleClient(clientSocket) }
             }
         } catch (e: Exception) {
-            // If the socket is closed intentionally, isRunning will be false.
             if (isRunning.get()) {
                 Log.w(TAG, "Accept loop stopped unexpectedly", e)
             } else {
@@ -105,13 +85,18 @@ class AndroidToVmBridge(
         }
     }
 
+    private class VmStream(
+        val input: InputStream,
+        val output: OutputStream,
+        val closer: Closeable,
+    )
+
     private fun handleClient(clientSocket: Socket) {
-        var vsockFd: FileDescriptor? = null
+        var vmStream: VmStream? = null
         try {
             val clientIn = clientSocket.getInputStream()
             val clientOut = clientSocket.getOutputStream()
 
-            // 1. Peek headers for auth check
             val buffer = ByteArray(4096)
             val bytesRead = clientIn.read(buffer)
             if (bytesRead == -1) return
@@ -124,93 +109,82 @@ class AndroidToVmBridge(
                 return
             }
 
-            // 2. Connect to VM (Silent retry until failure)
-            vsockFd = connectWithRetry()
-
-            if (vsockFd == null) {
+            vmStream = connectWithRetry()
+            if (vmStream == null) {
                 clientOut.write("HTTP/1.1 504 Gateway Timeout\r\n\r\nVM Not Ready".toByteArray())
                 return
             }
 
-            Log.d(TAG, "Client connected")
+            vmStream.output.write(buffer, 0, bytesRead)
+            vmStream.output.flush()
 
-            // 3. Forward buffered headers first
-            val vmOut = FileOutputStream(vsockFd)
-            val vmIn = FileInputStream(vsockFd)
-
-            vmOut.write(buffer, 0, bytesRead)
-            vmOut.flush()
-
-            // 4. Start bidirectional pipe
             val closeConnection = {
-                try {
-                    clientSocket.close()
-                } catch (e: Exception) {
-                    Log.v(TAG, "Error closing client socket", e)
-                }
-                if (vsockFd != null && vsockFd.valid()) {
-                    try {
-                        Os.close(vsockFd)
-                    } catch (e: Exception) {
-                        Log.v(TAG, "Error closing vsock", e)
-                    }
-                }
+                try { clientSocket.close() } catch (_: Exception) {}
+                try { vmStream.closer.close() } catch (_: Exception) {}
             }
 
             val t1 = thread {
-                pipe("Client->VM", clientIn, vmOut)
+                pipe("Client->VM", clientIn, vmStream.output)
                 closeConnection()
             }
             val t2 = thread {
-                pipe("VM->Client", vmIn, clientOut)
+                pipe("VM->Client", vmStream.input, clientOut)
                 closeConnection()
             }
-
             t1.join()
             t2.join()
-
-            Log.d(TAG, "Client disconnected")
         } catch (e: Exception) {
             Log.d(TAG, "Session ended: ${e.message}")
         } finally {
-            try {
-                clientSocket.close()
-            } catch (e: Exception) {
-                Log.v(TAG, "Error closing client socket", e)
-            }
-            if (vsockFd != null && vsockFd.valid()) {
-                try {
-                    Os.close(vsockFd)
-                } catch (e: Exception) {
-                    Log.v(TAG, "Error closing vsock", e)
-                }
-            }
+            try { clientSocket.close() } catch (_: Exception) {}
+            try { vmStream?.closer?.close() } catch (_: Exception) {}
         }
     }
 
-    // TODO(b/464250786): when a guest agent notifies the host when it is ready, we don't need to
-    // keep trying until it is ready.
-    private fun connectWithRetry(): FileDescriptor? {
-        val vmAddress = VmSocketAddress(vmPort, vmCid)
+    private fun connectWithRetry(): VmStream? {
+        val uPath = unixSocketPath
+        if (uPath != null) {
+            val addr = LocalSocketAddress(uPath, LocalSocketAddress.Namespace.FILESYSTEM)
+            for (i in 1..MAX_RETRIES) {
+                if (!isRunning.get()) return null
+                var ls: LocalSocket? = null
+                try {
+                    ls = LocalSocket(LocalSocket.SOCKET_STREAM)
+                    ls.connect(addr)
+                    val s = ls
+                    return VmStream(s.inputStream, s.outputStream, Closeable { s.close() })
+                } catch (_: Exception) {
+                    try { ls?.close() } catch (_: Exception) {}
+                    try { Thread.sleep(Constants.adjustTimeout(RETRY_DELAY_MS)) } catch (_: InterruptedException) {}
+                }
+            }
+            Log.e(TAG, "Unix socket connection failed after $MAX_RETRIES attempts: $uPath")
+            errorCallback("VM connection failed")
+            return null
+        }
 
+        val vmAddress = VmSocketAddress(vmPort, vmCid)
         for (i in 1..MAX_RETRIES) {
             if (!isRunning.get()) return null
-
             var fd: FileDescriptor? = null
             try {
                 fd = Os.socket(OsConstants.AF_VSOCK, OsConstants.SOCK_STREAM, 0)
                 Os.connect(fd, vmAddress)
-                return fd
-            } catch (e: ErrnoException) {
+                val connectedFd = fd
+                return VmStream(
+                    FileInputStream(connectedFd),
+                    FileOutputStream(connectedFd),
+                    Closeable {
+                        if (connectedFd.valid()) {
+                            try { Os.close(connectedFd) } catch (_: Exception) {}
+                        }
+                    },
+                )
+            } catch (_: ErrnoException) {
                 if (fd != null && fd.valid()) {
-                    try {
-                        Os.close(fd)
-                    } catch (_: Exception) {}
+                    try { Os.close(fd) } catch (_: Exception) {}
                 }
-
-                try {
-                    Thread.sleep(Constants.adjustTimeout(RETRY_DELAY_MS))
-                } catch (_: InterruptedException) {}
+                try { Thread.sleep(Constants.adjustTimeout(RETRY_DELAY_MS)) } catch (_: InterruptedException) {}
             } catch (e: Exception) {
                 Log.e(TAG, "Unexpected error in connectWithRetry", e)
                 return null
